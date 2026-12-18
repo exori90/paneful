@@ -181,6 +181,10 @@ impl App {
     }
 }
 
+/// Bring the window to the front when it is open, else start it.
 fn open_window() {
+    if platform::window_open() && platform::show_window(crate::ui::TITLE, 2000) {
+        return;
+    }
     let _ = platform::start_self(&[]);
 }

@@ -36,6 +36,19 @@ const PAGES: &[(Page, &str, &str)] =
 
 /// Open the window.
 pub fn run(path: PathBuf, demo: bool) -> eframe::Result {
+    // One window at a time: another start brings the open one to the front instead.
+    #[cfg(windows)]
+    let _claim = if demo {
+        None
+    } else {
+        match crate::platform::claim_window() {
+            Some(c) => Some(c),
+            None => {
+                crate::platform::show_window(TITLE, 5000);
+                return Ok(());
+            }
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)

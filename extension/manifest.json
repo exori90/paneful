@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Paneful",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Tells the Paneful app which tabs each window has open, so a preset can open them again.",
   "permissions": ["tabs", "nativeMessaging", "alarms"],
   "background": { "service_worker": "background.js" },

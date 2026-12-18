@@ -633,6 +633,7 @@ pub fn attach_console() {
 }
 
 const BACKGROUND_MUTEX: &str = "Local\\paneful-background";
+const WINDOW_MUTEX: &str = "Local\\paneful-window";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Paneful";
 
@@ -652,9 +653,18 @@ impl Drop for Claim {
 
 /// `None` when another background app already runs.
 pub fn claim_background() -> Option<Claim> {
+    claim(BACKGROUND_MUTEX)
+}
+
+/// `None` when another Paneful window is already open (or opening).
+pub fn claim_window() -> Option<Claim> {
+    claim(WINDOW_MUTEX)
+}
+
+fn claim(name: &str) -> Option<Claim> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = wide(BACKGROUND_MUTEX);
+    let name = wide(name);
     // SAFETY: valid NUL-terminated name; the handle is owned by the Claim.
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -669,9 +679,9 @@ pub fn claim_background() -> Option<Claim> {
     }
 }
 
-pub fn background_running() -> bool {
+fn mutex_exists(name: &str) -> bool {
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name = wide(BACKGROUND_MUTEX);
+    let name = wide(name);
     // SAFETY: valid NUL-terminated name; the handle is closed at once.
     unsafe {
         let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
@@ -681,6 +691,52 @@ pub fn background_running() -> bool {
         CloseHandle(h);
         true
     }
+}
+
+pub fn background_running() -> bool {
+    mutex_exists(BACKGROUND_MUTEX)
+}
+
+pub fn window_open() -> bool {
+    mutex_exists(WINDOW_MUTEX)
+}
+
+/// Bring the open Paneful window to the front, waiting up to `ms` for it to appear
+/// when another copy is still starting. False when there is none.
+pub fn show_window(title: &str, ms: u64) -> bool {
+    let me = unsafe { GetCurrentProcessId() };
+    let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    let find = || -> Option<HWND> {
+        let mut handles: Vec<HWND> = Vec::new();
+        // SAFETY: the callback only pushes into `handles`, alive for the call.
+        unsafe { EnumWindows(Some(on_window), &mut handles as *mut _ as LPARAM) };
+        handles.into_iter().find(|&hwnd| {
+            let mut pid = 0;
+            // SAFETY: plain query; a stale handle just fails.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            pid != 0
+                && pid != me
+                && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
+                && self::title(hwnd) == title
+                && exe_path(pid).map(|p| exe_file_name(&p).to_lowercase()) == exe
+        })
+    };
+    let mut found = None;
+    if !wait_for(ms, || {
+        found = find().filter(|&h| unsafe { IsWindowVisible(h) } != 0);
+        found.is_some()
+    }) {
+        return false;
+    }
+    let Some(hwnd) = found else { return false };
+    // SAFETY: a window handle we just found; stale handles just fail.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        bring_to_front(hwnd);
+    }
+    true
 }
 
 /// Start `paneful --background` now.
