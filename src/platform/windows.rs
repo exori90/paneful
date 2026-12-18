@@ -34,14 +34,17 @@ const SHELL_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_S
 /// Hosts whose windows can't be matched or started by their exe.
 const HOSTS: &[&str] = &["ApplicationFrameHost.exe", "TextInputHost.exe", "SystemSettings.exe"];
 
-pub struct WindowsDesktop;
+pub struct WindowsDesktop {
+    /// Win+keys were sent since the last `focus`, so Snap Assist may still show up.
+    snapped: std::cell::Cell<bool>,
+}
 
 impl WindowsDesktop {
     pub fn new() -> Self {
         // Real pixels on every monitor. Fails harmlessly if already set (eframe sets it too).
         // SAFETY: no pointers involved.
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        Self
+        Self { snapped: std::cell::Cell::new(false) }
     }
 }
 
@@ -283,6 +286,9 @@ impl Desktop for WindowsDesktop {
                 return;
             }
             bring_to_front(hwnd);
+            if !self.snapped.replace(false) {
+                return;
+            }
             // Snap Assist can open a moment after the last snap. Watch for it a little
             // longer, close it and give the focus back.
             let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
@@ -318,7 +324,10 @@ impl Desktop for WindowsDesktop {
                     // snapped right moves it on to the next screen.
                     if let Some(keys) = keys
                         && is_arranged(hwnd) == Some(false)
-                        && !snap_window(hwnd, &keys, target)
+                        && {
+                            self.snapped.set(true);
+                            !snap_window(hwnd, &keys, target)
+                        }
                     {
                         // Not snapped, or somewhere else than meant: put it back as it was.
                         if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
