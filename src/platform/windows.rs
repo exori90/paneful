@@ -279,8 +279,19 @@ impl Desktop for WindowsDesktop {
         let hwnd = window_id as usize as HWND;
         // SAFETY: a stale handle just fails.
         unsafe {
-            if IsWindow(hwnd) != 0 {
-                bring_to_front(hwnd);
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            bring_to_front(hwnd);
+            // Snap Assist can open a moment after the last snap. Watch for it a little
+            // longer, close it and give the focus back.
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if GetForegroundWindow() != hwnd && close_snap_assist(hwnd) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    bring_to_front(hwnd);
+                }
             }
         }
     }
@@ -525,18 +536,23 @@ fn win_key(k: VIRTUAL_KEY) {
 
 /// Close Snap Assist (Windows' offer to fill the rest of the screen) if it is in front.
 /// Only then: Escape must not go to an app.
-unsafe fn close_snap_assist(hwnd: HWND) {
+unsafe fn close_snap_assist(hwnd: HWND) -> bool {
     unsafe {
         let front = GetForegroundWindow();
         if front != hwnd && !front.is_null() {
             let mut pid = 0;
             GetWindowThreadProcessId(front, &mut pid);
-            if exe_path(pid).is_some_and(|p| exe_file_name(&p).eq_ignore_ascii_case("explorer.exe")) {
+            if exe_path(pid).is_some_and(|p| exe_file_name(&p).eq_ignore_ascii_case("explorer.exe")) && SNAP_ASSIST.contains(&class_name(front).as_str()) {
                 send(&[key(VK_ESCAPE, false), key(VK_ESCAPE, true)]);
+                return true;
             }
         }
+        false
     }
 }
+
+/// Window classes Snap Assist shows up as (Windows 11, and Windows 10's).
+const SNAP_ASSIST: &[&str] = &["XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "SnapAssistHostWindow"];
 
 /// Snap with Win+keys, one step at a time, checking each: if Win+Left didn't take,
 /// Win+Up would maximize the window and Win+Down minimize it. True when the window

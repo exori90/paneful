@@ -186,7 +186,10 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     let front = if opts.snap && !opts.dry_run { desktop.foreground() } else { None };
     let windows = desktop.windows()?;
     let mut remembered = opts.remember.as_deref().map(load_remembered).unwrap_or_default();
-    let known = remembered.get(&preset.name).cloned().unwrap_or_default();
+    let known: Vec<Option<u64>> = {
+        let saved = remembered.get(&preset.name);
+        preset.windows.iter().map(|r| saved.and_then(|m| m.get(&rule_key(r)).copied())).collect()
+    };
     let matched = match_windows(desktop, &monitors, preset, &windows, &known, &mut used);
     let mut ids: Vec<Option<u64>> = matched.iter().map(|w| w.map(|w| w.id)).collect();
 
@@ -249,7 +252,8 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
         desktop.focus(id);
     }
     if let Some(path) = opts.remember.as_deref().filter(|_| !opts.dry_run) {
-        remembered.insert(preset.name.clone(), ids);
+        let map = preset.windows.iter().zip(&ids).filter_map(|(r, id)| id.map(|id| (rule_key(r), id))).collect();
+        remembered.insert(preset.name.clone(), map);
         // Only a hint for next time: losing it is harmless.
         let _ = save_remembered(path, &remembered);
     }
@@ -312,7 +316,13 @@ fn match_windows<'a>(
     matched
 }
 
-type Remembered = HashMap<String, Vec<Option<u64>>>;
+/// Per preset: the window each rule got, by what the rule is (not its position, which
+/// changes when the preset is saved again).
+type Remembered = HashMap<String, HashMap<String, u64>>;
+
+fn rule_key(rule: &WindowRule) -> String {
+    format!("{}|{:?}|{:?}|{:?}", rule.app.exe.to_ascii_lowercase(), rule.app.title_contains, rule.monitor, rule.placement)
+}
 
 fn load_remembered(path: &Path) -> Remembered {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
