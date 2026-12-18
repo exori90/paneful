@@ -340,6 +340,16 @@ fn rule_key(rule: &WindowRule) -> String {
     format!("{}|{:?}|{:?}|{:?}", rule.app.exe.to_ascii_lowercase(), rule.app.title_contains, rule.monitor, rule.placement)
 }
 
+/// Forget which windows a preset's rules got. Called when the preset is saved from
+/// the open windows again: they are at their spots now, so matching finds them, and an
+/// old memory would undo a swap made by hand before saving.
+pub fn forget_windows(path: &Path, preset: &str) {
+    let mut remembered = load_remembered(path);
+    if remembered.remove(preset).is_some() {
+        let _ = save_remembered(path, &remembered);
+    }
+}
+
 fn load_remembered(path: &Path) -> Remembered {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -751,5 +761,27 @@ mod tests {
         assert!(title_likeness("notes.txt - Notepad", "notes.txt* - Notepad") > 0.9);
         assert!(title_likeness("a.txt - Notepad", "b.txt - Notepad") < title_likeness("a.txt - Notepad", "a.txt* - Notepad"));
         assert_eq!(title_likeness("", ""), 0.0);
+    }
+
+    #[test]
+    fn saving_again_keeps_a_swap_made_by_hand() {
+        let d = two_screens();
+        d.windows
+            .borrow_mut()
+            .extend([FakeDesktop::window(1, "app.exe", "A", Rect::new(0, 0, 100, 100)), FakeDesktop::window(2, "app.exe", "B", Rect::new(1920, 0, 100, 100))]);
+        let file = std::env::temp_dir().join(format!("paneful-forget-{}.json", std::process::id()));
+        let opts = ApplyOptions { remember: Some(file.clone()), ..opts() };
+        let first = capture(&d, "p", &CaptureOptions::default()).unwrap();
+        apply(&d, &first, &opts).unwrap();
+        // Swap by hand, save again, apply: the swap stays.
+        d.windows.borrow_mut()[0].rect = Rect::new(1920, 0, 100, 100);
+        d.windows.borrow_mut()[1].rect = Rect::new(0, 0, 100, 100);
+        let second = capture(&d, "p", &CaptureOptions::default()).unwrap();
+        forget_windows(&file, "p");
+        apply(&d, &second, &opts).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let ws = d.windows.borrow();
+        assert_eq!(ws[0].rect.x, 1920);
+        assert_eq!(ws[1].rect.x, 0);
     }
 }

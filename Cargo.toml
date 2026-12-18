@@ -1,6 +1,6 @@
 [package]
 name = "paneful"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 description = "Save your app windows across all your monitors as presets, and put them back in one click"
 readme = "README.md"

@@ -130,6 +130,7 @@ fn run(cmd: Cmd, path: PathBuf) -> Result<()> {
             let note = engine::missing_tabs_note(&preset);
             cfg.upsert(preset);
             config::save(&path, &cfg)?;
+            engine::forget_windows(&config::remember_path(&path), &name);
             println!("Saved {n} window(s) and {tabs} browser tab(s) as {name}.");
             if let Some(note) = note {
                 println!("{note}");

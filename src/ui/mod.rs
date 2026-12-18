@@ -196,6 +196,9 @@ impl App {
         match engine::capture(&**d, name, &CaptureOptions::default()) {
             Ok(p) => {
                 self.notice = engine::missing_tabs_note(&p);
+                if !self.demo {
+                    engine::forget_windows(&config::remember_path(&self.path), name);
+                }
                 Some(p)
             }
             Err(e) => {

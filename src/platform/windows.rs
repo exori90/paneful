@@ -129,10 +129,11 @@ fn image_path_by_pid(pid: u32) -> Option<String> {
         process_id: HANDLE,
         image_name: UNICODE_STRING,
     }
-    let mut buf = vec![0u16; 32768];
+    // The longest a UNICODE_STRING can hold: 32767 UTF-16 units.
+    let mut buf = vec![0u16; 32767];
     let mut info = ProcessIdInformation {
         process_id: pid as usize as HANDLE,
-        image_name: UNICODE_STRING { Length: 0, MaximumLength: (buf.len() * 2) as u16 - 2, Buffer: buf.as_mut_ptr() },
+        image_name: UNICODE_STRING { Length: 0, MaximumLength: (buf.len() * 2) as u16, Buffer: buf.as_mut_ptr() },
     };
     // SAFETY: `info` points at a buffer of MaximumLength bytes that outlives the call.
     let status = unsafe {
