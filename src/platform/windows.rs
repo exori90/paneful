@@ -324,6 +324,7 @@ impl Desktop for WindowsDesktop {
                     // snapped right moves it on to the next screen.
                     if let Some(keys) = keys
                         && is_arranged(hwnd) == Some(false)
+                        && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0
                         && {
                             self.snapped.set(true);
                             !snap_window(hwnd, &keys, target)
