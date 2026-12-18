@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,9 +20,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
-    WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows_sys::core::BOOL;
 
@@ -292,6 +292,11 @@ impl Desktop for WindowsDesktop {
             if IsWindow(hwnd) == 0 {
                 bail!("the window has closed");
             }
+            let keys = if snap && state == WindowState::Normal { snap_keys(target) } else { None };
+            // Already snapped at its spot: leave it. Restoring it would unsnap it.
+            if keys.is_some() && is_arranged(hwnd) == Some(true) && frame_bounds(hwnd).is_some_and(|f| close(rect(f), target)) {
+                return Ok(());
+            }
             ShowWindow(hwnd, SW_RESTORE);
             if !move_to(hwnd, target) {
                 bail!("Windows refused to move it (it may run as administrator)");
@@ -300,15 +305,15 @@ impl Desktop for WindowsDesktop {
                 WindowState::Normal => {
                     // Only from a window that isn't snapped already: Win+Right on a window
                     // snapped right moves it on to the next screen.
-                    if snap
+                    if let Some(keys) = keys
                         && is_arranged(hwnd) == Some(false)
-                        && let Some(keys) = snap_keys(target)
+                        && !snap_window(hwnd, &keys, target)
                     {
-                        snap_window(hwnd, &keys);
-                        // Somewhere else than meant (another screen, say): put it back, unsnapped.
-                        if frame_bounds(hwnd).is_some_and(|f| !close(rect(f), target)) {
-                            move_to(hwnd, target);
+                        // Not snapped, or somewhere else than meant: put it back as it was.
+                        if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+                            ShowWindow(hwnd, SW_RESTORE);
                         }
+                        move_to(hwnd, target);
                     }
                 }
                 WindowState::Maximized => {
@@ -471,42 +476,57 @@ fn send(inputs: &[INPUT]) {
 }
 
 /// Make `hwnd` the foreground window. Windows lets a program do that only right after
-/// input, so a lone Alt press comes first, as other window tools do.
+/// input, so a lone Alt press comes first, as other window tools do, and the input
+/// queues are joined for a moment.
 unsafe fn bring_to_front(hwnd: HWND) -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::BringWindowToTop;
     unsafe {
-        if GetForegroundWindow() == hwnd {
-            return true;
-        }
-        send(&[key(VK_MENU, false), key(VK_MENU, true)]);
-        SetForegroundWindow(hwnd);
-        for _ in 0..20 {
+        for _ in 0..3 {
             if GetForegroundWindow() == hwnd {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            let front_thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            let me = GetCurrentThreadId();
+            let joined = front_thread != 0 && front_thread != me && AttachThreadInput(me, front_thread, 1) != 0;
+            send(&[key(VK_MENU, false), key(VK_MENU, true)]);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            if joined {
+                AttachThreadInput(me, front_thread, 0);
+            }
+            if wait_for(500, || GetForegroundWindow() == hwnd) {
+                return true;
+            }
         }
         false
     }
 }
 
-/// Snap with Win+keys. The window is already at its spot, so if anything fails it
-/// stays where it is, just not snapped.
-unsafe fn snap_window(hwnd: HWND, keys: &[VIRTUAL_KEY]) {
+/// Check `done` every 20 ms for up to `ms`.
+fn wait_for(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn win_key(k: VIRTUAL_KEY) {
+    send(&[key(VK_LWIN, false), key(k, false), key(k, true), key(VK_LWIN, true)]);
+}
+
+/// Close Snap Assist (Windows' offer to fill the rest of the screen) if it is in front.
+/// Only then: Escape must not go to an app.
+unsafe fn close_snap_assist(hwnd: HWND) {
     unsafe {
-        // A resizable window only: Windows does not snap the others.
-        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0 || !bring_to_front(hwnd) {
-            return;
-        }
-        let mut inputs = vec![key(VK_LWIN, false)];
-        for &k in keys {
-            inputs.push(key(k, false));
-            inputs.push(key(k, true));
-        }
-        inputs.push(key(VK_LWIN, true));
-        send(&inputs);
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        // Windows may now offer to fill the rest of the screen (Snap Assist). Close it,
-        // but only when it is that offer in front: Escape must not go to an app.
         let front = GetForegroundWindow();
         if front != hwnd && !front.is_null() {
             let mut pid = 0;
@@ -515,6 +535,34 @@ unsafe fn snap_window(hwnd: HWND, keys: &[VIRTUAL_KEY]) {
                 send(&[key(VK_ESCAPE, false), key(VK_ESCAPE, true)]);
             }
         }
+    }
+}
+
+/// Snap with Win+keys, one step at a time, checking each: if Win+Left didn't take,
+/// Win+Up would maximize the window and Win+Down minimize it. True when the window
+/// ends up snapped at `target`.
+unsafe fn snap_window(hwnd: HWND, keys: &[VIRTUAL_KEY], target: Rect) -> bool {
+    unsafe {
+        // A resizable window only: Windows does not snap the others.
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0 {
+            return false;
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            if !bring_to_front(hwnd) {
+                return false;
+            }
+            win_key(k);
+            let snapped = wait_for(700, || is_arranged(hwnd) == Some(true) && IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0);
+            close_snap_assist(hwnd);
+            if !snapped {
+                return false;
+            }
+            // Let Windows finish the move before the next key.
+            if i + 1 < keys.len() {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        wait_for(500, || frame_bounds(hwnd).is_some_and(|f| close(rect(f), target)))
     }
 }
 
