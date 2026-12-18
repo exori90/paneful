@@ -163,20 +163,7 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     let mut pending: Vec<usize> = Vec::new();
 
     let windows = desktop.windows()?;
-    // Browser windows that show one of their saved tabs go to their own rule first, so
-    // two browser rules don't swap windows.
-    let mut matched: Vec<Option<&Window>> = vec![None; preset.windows.len()];
-    for (i, rule) in preset.windows.iter().enumerate() {
-        if rule.app.title_contains.is_none() && !rule.tabs.is_empty() {
-            let shows_tab = |w: &Window| rule.tabs.iter().any(|t| !t.title.is_empty() && w.title.starts_with(&t.title));
-            matched[i] = take(&windows, &mut used, |w| rule.app.matches(w) && shows_tab(w));
-        }
-    }
-    for (i, rule) in preset.windows.iter().enumerate() {
-        if matched[i].is_none() {
-            matched[i] = take(&windows, &mut used, |w| rule.app.matches(w));
-        }
-    }
+    let matched = match_windows(desktop, &monitors, preset, &windows, &mut used);
 
     for (i, rule) in preset.windows.iter().enumerate() {
         let exe = rule.app.exe.clone();
@@ -233,6 +220,56 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     }
 
     Ok(outcomes.into_iter().map(|o| o.expect("every rule has an outcome")).collect())
+}
+
+/// Pair each rule with an open window. Rules that name a title go first. Within that, a
+/// pair scores by how many of the rule's saved tabs the window has open now (browsers),
+/// then by its saved title, then by how close the window already is to the rule's spot.
+/// The window list comes in z-order, which changes every time a window is moved, so
+/// going by that order alone makes windows of one app swap places on each apply.
+fn match_windows<'a>(desktop: &dyn Desktop, monitors: &[Monitor], preset: &Preset, windows: &'a [Window], used: &mut HashSet<u64>) -> Vec<Option<&'a Window>> {
+    let wants_tabs = preset.windows.iter().any(|r| !r.tabs.is_empty());
+    let open_tabs = if wants_tabs { tabs_by_window(desktop, windows) } else { HashMap::new() };
+    let mut matched: Vec<Option<&Window>> = vec![None; preset.windows.len()];
+    for specific in [true, false] {
+        let mut pairs: Vec<(i64, i64, usize, usize)> = Vec::new();
+        for (i, rule) in preset.windows.iter().enumerate() {
+            if rule.app.title_contains.is_some() != specific {
+                continue;
+            }
+            let target = resolve_monitor(monitors, &rule.monitor).map(|m| rule.placement.to_rect(m.work_area).center());
+            for (k, w) in windows.iter().enumerate() {
+                if used.contains(&w.id) || !rule.app.matches(w) {
+                    continue;
+                }
+                let mut score = 0i64;
+                if let Some(now) = open_tabs.get(&w.id) {
+                    score += 10 * rule.tabs.iter().filter(|t| !t.url.is_empty() && now.iter().any(|n| same_url(&n.url, &t.url))).count() as i64;
+                }
+                if rule.tabs.iter().any(|t| !t.title.is_empty() && w.title.starts_with(&t.title)) {
+                    score += 5;
+                }
+                let distance = target.map_or(0, |(tx, ty)| {
+                    let (cx, cy) = w.rect.center();
+                    i64::from(tx - cx).pow(2) + i64::from(ty - cy).pow(2)
+                });
+                pairs.push((-score, distance, i, k));
+            }
+        }
+        pairs.sort();
+        for (_, _, i, k) in pairs {
+            if matched[i].is_none() && !used.contains(&windows[k].id) {
+                used.insert(windows[k].id);
+                matched[i] = Some(&windows[k]);
+            }
+        }
+    }
+    matched
+}
+
+fn same_url(a: &str, b: &str) -> bool {
+    let trim = |u: &str| u.trim_end_matches('/').to_ascii_lowercase();
+    trim(a) == trim(b)
 }
 
 fn take<'a>(windows: &'a [Window], used: &mut HashSet<u64>, fits: impl Fn(&Window) -> bool) -> Option<&'a Window> {
@@ -467,5 +504,59 @@ mod tests {
         };
         apply(&d, &preset, &opts()).unwrap();
         assert_eq!(d.launched.borrow()[0].args, ["--profile-directory=Default", "--new-window", "https://a", "https://b"]);
+    }
+
+    fn chrome_rule(device: &str, tabs: Vec<Tab>) -> WindowRule {
+        WindowRule {
+            app: AppMatch { exe: "chrome.exe".into(), title_contains: None },
+            monitor: MonitorRef { device: Some(device.into()), index: None, primary: false },
+            placement: Placement::FULL,
+            state: WindowState::Normal,
+            launch: None,
+            tabs,
+        }
+    }
+
+    #[test]
+    fn browser_windows_match_by_open_tabs_when_titles_changed() {
+        let mut d = two_screens();
+        // The active tabs are different from when the preset was saved.
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "chrome.exe", "Docs - Google Chrome", Rect::new(5, 5, 10, 10)),
+            FakeDesktop::window(2, "chrome.exe", "News - Google Chrome", Rect::new(5, 5, 10, 10)),
+        ]);
+        let session = |tabs: Vec<Tab>| BrowserWindow { bounds: None, tabs, active: 0 };
+        d.browser_sessions = vec![
+            ("chrome.exe".into(), session(vec![tab("https://docs", "Docs"), tab("https://mail/", "Inbox (3)")])),
+            ("chrome.exe".into(), session(vec![tab("https://news", "News"), tab("https://video", "Video")])),
+        ];
+        let preset = Preset {
+            name: "p".into(),
+            description: None,
+            hotkey: None,
+            windows: vec![chrome_rule("DISPLAY1", vec![tab("https://video", "Video")]), chrome_rule("DISPLAY2", vec![tab("https://mail", "Inbox")])],
+        };
+        apply(&d, &preset, &opts()).unwrap();
+        let ws = d.windows.borrow();
+        assert_eq!(ws[0].rect.x, 1920, "the mail window on screen 2");
+        assert_eq!(ws[1].rect.x, 0, "the video window on screen 1");
+    }
+
+    #[test]
+    fn windows_of_one_app_stay_put_when_applied_again() {
+        let d = two_screens();
+        // Listed in the opposite order from the rules, as z-order may be after an apply.
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "chrome.exe", "A - Google Chrome", Rect::new(1920, 0, 1920, 1040)),
+            FakeDesktop::window(2, "chrome.exe", "B - Google Chrome", Rect::new(0, 0, 1920, 1040)),
+        ]);
+        let preset =
+            Preset { name: "p".into(), description: None, hotkey: None, windows: vec![chrome_rule("DISPLAY1", vec![]), chrome_rule("DISPLAY2", vec![])] };
+        for _ in 0..2 {
+            apply(&d, &preset, &opts()).unwrap();
+            let ws = d.windows.borrow();
+            assert_eq!(ws[0].rect.x, 1920, "A stays on screen 2");
+            assert_eq!(ws[1].rect.x, 0, "B stays on screen 1");
+        }
     }
 }
