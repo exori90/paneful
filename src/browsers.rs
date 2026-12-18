@@ -216,7 +216,7 @@ impl<'a> Pickle<'a> {
     fn string16(&mut self) -> Option<String> {
         let len = usize::try_from(self.int()?).ok()?;
         let raw = self.bytes(len * 2)?;
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         Some(String::from_utf16_lossy(&units))
     }
 }
