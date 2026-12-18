@@ -547,14 +547,40 @@ unsafe fn snap_window(hwnd: HWND, keys: &[VIRTUAL_KEY], target: Rect) -> bool {
         if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0 {
             return false;
         }
+        let snapped = || is_arranged(hwnd) == Some(true) && IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0;
         for (i, &k) in keys.iter().enumerate() {
-            if !bring_to_front(hwnd) {
-                return false;
+            // Another program can take the focus back, or the last Snap Assist may still
+            // be closing: then the key never reaches this window. Try again.
+            let mut done = false;
+            for _ in 0..3 {
+                // A slow earlier try may have landed after all: pressing Up again on a
+                // quarter would maximize it.
+                if i > 0 && snapped() && frame_bounds(hwnd).is_some_and(|f| close(rect(f), target)) {
+                    done = true;
+                    break;
+                }
+                if i == 0 && snapped() {
+                    done = true;
+                    break;
+                }
+                close_snap_assist(hwnd);
+                if !bring_to_front(hwnd) {
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                if GetForegroundWindow() != hwnd {
+                    continue;
+                }
+                // After the first key the window is snapped already; wait for the move.
+                let before = frame_bounds(hwnd).map(rect);
+                win_key(k);
+                done = wait_for(700, || snapped() && (i == 0 || frame_bounds(hwnd).map(rect) != before));
+                close_snap_assist(hwnd);
+                if done || IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+                    break;
+                }
             }
-            win_key(k);
-            let snapped = wait_for(700, || is_arranged(hwnd) == Some(true) && IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0);
-            close_snap_assist(hwnd);
-            if !snapped {
+            if !done {
                 return false;
             }
             // Let Windows finish the move before the next key.
