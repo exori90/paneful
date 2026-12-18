@@ -1,0 +1,21 @@
+# Build and test every change on Windows, where paneful runs, and on Linux.
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

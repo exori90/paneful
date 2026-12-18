@@ -1,1 +1,58 @@
-# paneful
+# Paneful
+
+Save where your apps are on every screen as a preset, and put them all back in one click.
+Arrange your windows across your monitors the way you like them for coding, streaming or
+a meeting, save that, and later Paneful moves each window back to its screen and its place.
+Apps in a preset that aren't open are started first. For Windows 10 and 11.
+
+![The Presets page: a card for each preset with a drawing of where its apps go](docs/images/presets.png)
+
+- **Presets:** save the layout you have now, give it a name, and apply it later.
+- **Editor:** pick the screen for each app, snap it to a half, third or quarter, or type an
+  exact position. Choose whether it shows maximized, and what to start when it isn't open.
+- **Screens:** your monitors as Windows arranges them, with the windows open on them now.
+- **From the command line:** `paneful apply "Coding"` puts a preset in place without the
+  window, for a desktop shortcut or a hotkey tool.
+
+![Editing a preset: the screen, place and start command of each app](docs/images/editor.png)
+
+## How it finds screens and windows
+
+- Positions are saved as parts of a screen (left half, the top 60 %), not as pixels, so a
+  preset still fits after you change a resolution or scaling.
+- Each app remembers its screen by Windows' name for it (`\\.\DISPLAY2`) and by its place
+  from left to right. When that screen isn't connected, the app goes to the main screen.
+- An app is found by its program (`chrome.exe`). When a preset has two windows of the same
+  program, they take the open windows in turn. *Window title has* picks a window by its
+  title instead.
+
+## Use
+
+```
+paneful                      open the window
+paneful capture "Coding"     save the windows open now as a preset
+paneful apply "Coding"       put them back (--no-launch, --dry-run)
+paneful list                 the saved presets
+paneful monitors             the connected screens
+paneful windows              the windows Paneful can move
+paneful --demo               try the window with made-up screens and apps
+```
+
+Presets are kept in `%APPDATA%\paneful\presets.toml`, a plain text file you can edit by hand.
+
+## Build
+
+```
+cargo build --release
+```
+
+`target\release\paneful.exe` is the whole app. It also builds and runs on Linux, where
+only `--demo` does anything so far.
+
+## Not yet
+
+- Apps from the Microsoft Store show their windows through `ApplicationFrameHost.exe`, so
+  they can't be told apart or started yet and are left out.
+- Windows of programs that run as administrator can only be moved when Paneful runs as
+  administrator too.
+- No tray icon or hotkeys of its own yet.

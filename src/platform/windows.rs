@@ -1,0 +1,285 @@
+//! Win32 backend: monitors, top-level windows, moving them, starting programs.
+
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Result, bail};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+};
+use windows_sys::core::BOOL;
+
+use super::{Desktop, sort_monitors};
+use crate::model::{Launch, Monitor, Rect, Window, WindowState, exe_file_name};
+
+/// Shell windows that are always there and are not apps.
+const SHELL_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+/// Hosts whose windows can't be matched or started by their exe.
+const HOSTS: &[&str] = &["ApplicationFrameHost.exe", "TextInputHost.exe", "SystemSettings.exe"];
+
+pub struct WindowsDesktop;
+
+impl WindowsDesktop {
+    pub fn new() -> Self {
+        // Real pixels on every monitor. Fails harmlessly if already set (eframe sets it too).
+        // SAFETY: no pointers involved.
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self
+    }
+}
+
+fn rect(r: RECT) -> Rect {
+    Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+unsafe extern "system" fn on_monitor(hmon: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+    // SAFETY: `out` is the Vec passed by `monitors`, alive for the call.
+    unsafe {
+        let mut info: MONITORINFOEXW = zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
+            (*(out as *mut Vec<Monitor>)).push(Monitor {
+                device: wide_to_string(&info.szDevice),
+                primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                bounds: rect(info.monitorInfo.rcMonitor),
+                work_area: rect(info.monitorInfo.rcWork),
+            });
+        }
+    }
+    1
+}
+
+unsafe extern "system" fn on_window(hwnd: HWND, out: LPARAM) -> BOOL {
+    // SAFETY: `out` is the Vec passed by `windows`, alive for the call.
+    unsafe { (*(out as *mut Vec<HWND>)).push(hwnd) };
+    1
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: buffer and its length match.
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn title(hwnd: HWND) -> String {
+    // SAFETY: buffer and its length match.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+}
+
+fn exe_path(pid: u32) -> Option<String> {
+    // SAFETY: the handle is closed before returning; buffer and length match.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn cloaked(hwnd: HWND) -> bool {
+    let mut v: u32 = 0;
+    // SAFETY: `v` is a u32 as DWMWA_CLOAKED expects.
+    let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut v as *mut u32 as *mut c_void, 4) };
+    hr == 0 && v != 0
+}
+
+/// The visible frame, without the invisible resize borders Windows 10 and 11 add.
+fn frame_bounds(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: `r` is a RECT as DWMWA_EXTENDED_FRAME_BOUNDS expects.
+    unsafe {
+        let mut r: RECT = zeroed();
+        let hr = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut RECT as *mut c_void, size_of::<RECT>() as u32);
+        (hr == 0).then_some(r)
+    }
+}
+
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: `r` is a valid out pointer.
+    unsafe {
+        let mut r: RECT = zeroed();
+        (GetWindowRect(hwnd, &mut r) != 0).then_some(r)
+    }
+}
+
+fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    // SAFETY: `p` is a valid out pointer with its length set.
+    unsafe {
+        let mut p: WINDOWPLACEMENT = zeroed();
+        p.length = size_of::<WINDOWPLACEMENT>() as u32;
+        (GetWindowPlacement(hwnd, &mut p) != 0).then_some(p)
+    }
+}
+
+fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
+    // SAFETY: `info` is a valid out pointer with its size set.
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(mon, &mut info) != 0).then_some(info)
+    }
+}
+
+fn describe(hwnd: HWND, own_pid: u32) -> Option<Window> {
+    // SAFETY: plain queries on a handle from EnumWindows; stale handles just fail.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+            return None;
+        }
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0 || cloaked(hwnd) {
+            return None;
+        }
+        let title = title(hwnd);
+        if title.is_empty() || SHELL_CLASSES.contains(&class_name(hwnd).as_str()) {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == own_pid {
+            return None;
+        }
+        let exe_path = exe_path(pid)?;
+        if HOSTS.iter().any(|h| h.eq_ignore_ascii_case(exe_file_name(&exe_path))) {
+            return None;
+        }
+        let p = placement(hwnd)?;
+        let state = match p.showCmd as i32 {
+            SW_SHOWMAXIMIZED => WindowState::Maximized,
+            SW_SHOWMINIMIZED => WindowState::Minimized,
+            _ => WindowState::Normal,
+        };
+        let r = if state == WindowState::Normal {
+            rect(frame_bounds(hwnd).or_else(|| window_rect(hwnd))?)
+        } else {
+            // The restored rectangle is in workspace coordinates: relative to the
+            // work area of the window's monitor rather than to the screen.
+            let mut r = rect(p.rcNormalPosition);
+            if let Some(m) = monitor_info(hwnd) {
+                r.x += m.rcWork.left - m.rcMonitor.left;
+                r.y += m.rcWork.top - m.rcMonitor.top;
+            }
+            r
+        };
+        Some(Window { id: hwnd as usize as u64, title, exe_path, rect: r, state })
+    }
+}
+
+impl Desktop for WindowsDesktop {
+    fn monitors(&self) -> Result<Vec<Monitor>> {
+        let mut out: Vec<Monitor> = Vec::new();
+        // SAFETY: the callback only runs during this call.
+        let ok = unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(on_monitor), &mut out as *mut _ as LPARAM) };
+        if ok == 0 {
+            bail!("could not list the monitors");
+        }
+        sort_monitors(&mut out);
+        Ok(out)
+    }
+
+    fn windows(&self) -> Result<Vec<Window>> {
+        let mut handles: Vec<HWND> = Vec::new();
+        // SAFETY: the callback only runs during this call.
+        unsafe { EnumWindows(Some(on_window), &mut handles as *mut _ as LPARAM) };
+        // SAFETY: no pointers involved.
+        let own = unsafe { GetCurrentProcessId() };
+        Ok(handles.into_iter().filter_map(|h| describe(h, own)).collect())
+    }
+
+    fn place(&self, window_id: u64, target: Rect, state: WindowState) -> Result<()> {
+        let hwnd = window_id as usize as HWND;
+        // SAFETY: Win32 refuses stale or foreign handles with an error, which we report.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                bail!("the window has closed");
+            }
+            ShowWindow(hwnd, SW_RESTORE);
+            // Twice: moving to a monitor with another scale makes Windows resize the
+            // window once it arrives, and the invisible borders change size with it.
+            for _ in 0..2 {
+                let (outer, frame) = (window_rect(hwnd), frame_bounds(hwnd));
+                let (l, t, r, b) = match (outer, frame) {
+                    (Some(o), Some(f)) => (f.left - o.left, f.top - o.top, o.right - f.right, o.bottom - f.bottom),
+                    _ => (0, 0, 0, 0),
+                };
+                let ok = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    target.x - l,
+                    target.y - t,
+                    target.width + l + r,
+                    target.height + t + b,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if ok == 0 {
+                    bail!("Windows refused to move it (it may run as administrator)");
+                }
+            }
+            match state {
+                WindowState::Normal => {}
+                WindowState::Maximized => {
+                    ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                WindowState::Minimized => {
+                    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn launch(&self, launch: &Launch) -> Result<()> {
+        let path = Path::new(&launch.path);
+        let mut cmd = Command::new(path);
+        cmd.args(&launch.args);
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn().map_err(|e| anyhow::anyhow!("could not start {}: {e}", launch.path))?;
+        Ok(())
+    }
+}
+
+/// Open a file or folder with its default program.
+pub fn open(path: &Path) -> Result<()> {
+    Command::new("explorer").arg(path).spawn()?;
+    Ok(())
+}
+
+/// A release build has no console of its own. When started from a terminal, print there.
+pub fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: no pointers involved; fails harmlessly without a parent console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}

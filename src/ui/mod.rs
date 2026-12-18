@@ -1,0 +1,432 @@
+//! The window: a list of presets, an editor for one, the screens, and settings.
+//! Like Hidra's settings window, changes save by themselves a moment after they are made.
+
+mod map;
+mod presets;
+pub mod theme;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use anyhow::Result;
+use eframe::egui::{self, Color32, RichText};
+use egui_phosphor::regular as icon;
+
+use crate::config::{self, Config};
+use crate::engine::{self, ApplyOptions, CaptureOptions, Outcome};
+use crate::model::{Monitor, Preset, Window, WindowState};
+use crate::platform::{self, Desktop, fake::FakeDesktop};
+
+pub const TITLE: &str = "Paneful";
+/// Seconds after the last change before saving, so typing a name is one save.
+const SAVE_DELAY: f64 = 0.4;
+/// Seconds between looks at the screens and windows.
+const LOOK_EVERY: f64 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Presets,
+    Screens,
+    Settings,
+}
+
+const PAGES: &[(Page, &str, &str)] =
+    &[(Page::Presets, "Presets", icon::SQUARES_FOUR), (Page::Screens, "Screens", icon::MONITOR), (Page::Settings, "Settings", icon::GEAR_SIX)];
+
+/// Open the window.
+pub fn run(path: PathBuf, demo: bool) -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_app_id("paneful")
+            .with_inner_size([1000.0, 720.0])
+            .with_min_inner_size([820.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "paneful",
+        options,
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(App::open(path, demo)))
+        }),
+    )
+}
+
+pub struct App {
+    path: PathBuf,
+    cfg: Config,
+    /// What is on disk.
+    saved: Config,
+    /// The file couldn't be read: nothing is saved until the user agrees to start over.
+    load_error: Option<String>,
+    error: Option<String>,
+    changed_at: Option<f64>,
+    had_focus: bool,
+    page: Page,
+    presets: presets::State,
+    desktop: Option<Box<dyn Desktop>>,
+    /// Why there is no desktop to work with.
+    desktop_error: Option<String>,
+    demo: bool,
+    monitors: Vec<Monitor>,
+    windows: Vec<Window>,
+    looked_at: Option<f64>,
+    /// A preset being applied in the background.
+    job: Option<(String, Receiver<Result<Vec<Outcome>>>)>,
+    /// What happened the last time a preset was applied.
+    report: Option<(String, Vec<Outcome>)>,
+}
+
+impl App {
+    pub fn open(path: PathBuf, demo: bool) -> Self {
+        let (cfg, load_error) = match config::load(&path) {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(format!("{e:#}"))),
+        };
+        let (desktop, desktop_error): (Option<Box<dyn Desktop>>, _) = if demo {
+            (Some(Box::new(FakeDesktop::demo())), None)
+        } else {
+            match platform::native() {
+                Ok(d) => (Some(d), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        };
+        Self {
+            path,
+            saved: cfg.clone(),
+            cfg,
+            load_error,
+            error: None,
+            changed_at: None,
+            had_focus: false,
+            page: Page::Presets,
+            presets: presets::State::default(),
+            desktop,
+            desktop_error,
+            demo,
+            monitors: Vec::new(),
+            windows: Vec::new(),
+            looked_at: None,
+            job: None,
+            report: None,
+        }
+    }
+
+    fn look(&mut self) {
+        let Some(d) = &self.desktop else { return };
+        match d.monitors().and_then(|m| Ok((m, d.windows()?))) {
+            Ok((m, w)) => {
+                self.monitors = m;
+                self.windows = w;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn save(&mut self) {
+        self.changed_at = None;
+        if self.cfg == self.saved || self.load_error.is_some() {
+            return;
+        }
+        match config::save(&self.path, &self.cfg) {
+            Ok(()) => {
+                self.saved = self.cfg.clone();
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Back in the window: `paneful capture` may have changed the file meanwhile.
+    fn on_focus(&mut self) {
+        self.looked_at = None;
+        if self.cfg != self.saved || self.load_error.is_some() {
+            return;
+        }
+        if let Ok(c) = config::load(&self.path)
+            && c != self.saved
+        {
+            self.cfg = c.clone();
+            self.saved = c;
+            self.presets.editing = self.presets.editing.filter(|i| *i < self.cfg.presets.len());
+        }
+    }
+
+    /// Save the open windows as a preset.
+    fn capture(&mut self, name: &str) -> Option<Preset> {
+        let d = self.desktop.as_ref()?;
+        match engine::capture(&**d, name, &CaptureOptions::default()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                None
+            }
+        }
+    }
+
+    fn start_apply(&mut self, ctx: &egui::Context, preset: Preset) {
+        if self.job.is_some() {
+            return;
+        }
+        let opts = ApplyOptions {
+            launch: self.cfg.settings.launch_missing,
+            launch_timeout: Duration::from_secs(self.cfg.settings.launch_timeout_secs),
+            ..Default::default()
+        };
+        let name = preset.name.clone();
+        let (tx, rx) = mpsc::channel();
+        if self.demo {
+            if let Some(d) = &self.desktop {
+                let _ = tx.send(engine::apply(&**d, &preset, &opts));
+            }
+        } else {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = platform::native().and_then(|d| engine::apply(&*d, &preset, &opts));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+        self.job = Some((name, rx));
+        self.report = None;
+    }
+
+    fn poll_job(&mut self) {
+        let Some((name, rx)) = &self.job else { return };
+        match rx.try_recv() {
+            Ok(Ok(outcomes)) => {
+                self.report = Some((name.clone(), outcomes));
+                self.job = None;
+                self.looked_at = None;
+            }
+            Ok(Err(e)) => {
+                self.error = Some(format!("{e:#}"));
+                self.job = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let focused = ui.input(|i| i.focused);
+        if focused && !self.had_focus {
+            self.on_focus();
+        }
+        self.had_focus = focused;
+        let now = ui.input(|i| i.time);
+        if self.looked_at.is_none_or(|t| now - t > LOOK_EVERY) {
+            self.looked_at = Some(now);
+            self.look();
+        }
+        ui.request_repaint_after(Duration::from_secs_f64(LOOK_EVERY));
+        self.poll_job();
+
+        let before = self.cfg.clone();
+        egui::Panel::left("nav").exact_size(176.0).resizable(false).show(ui, |ui| self.nav(ui));
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(20)).show(ui, |ui| {
+            self.banners(ui);
+            match self.page {
+                Page::Presets => presets::show(self, ui),
+                Page::Screens => self.screens_page(ui),
+                Page::Settings => self.settings_page(ui),
+            }
+        });
+
+        if self.cfg != before {
+            self.changed_at = Some(now);
+        }
+        if let Some(t) = self.changed_at {
+            let left = t + SAVE_DELAY - now;
+            if left <= 0.0 {
+                self.save();
+                ui.request_repaint();
+            } else {
+                ui.request_repaint_after(Duration::from_secs_f64(left));
+            }
+        }
+    }
+
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(14.0);
+        ui.label(RichText::new("Paneful").size(20.0).family(theme::bold()));
+        let screens = match self.monitors.len() {
+            1 => "1 screen".to_string(),
+            n => format!("{n} screens"),
+        };
+        ui.label(RichText::new(screens).small().weak());
+        ui.add_space(8.0);
+        for (page, name, icon) in PAGES {
+            let selected = self.page == *page;
+            let text = format!("{icon}   {name}");
+            let r = ui.add(egui::Button::selectable(selected, (text.as_str(), egui::Atom::grow())).min_size([ui.available_width(), 38.0].into()));
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, *name));
+            if r.clicked() {
+                self.page = *page;
+                if *page == Page::Presets {
+                    self.presets.editing = None;
+                }
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(12.0);
+            if let Some(e) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Something went wrong: {e}"));
+            } else if self.load_error.is_none() {
+                let text = if self.cfg == self.saved { "Changes save by themselves" } else { "Saving..." };
+                ui.label(RichText::new(text).small().weak());
+            }
+        });
+    }
+
+    fn banners(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = self.load_error.clone() {
+            banner(ui, |ui| {
+                ui.strong("Your presets file can't be read, so changes are not saved.");
+                ui.label(RichText::new(e).small());
+                if ui.button("Start over with no presets").clicked() {
+                    let _ = std::fs::copy(&self.path, self.path.with_extension("toml.bak"));
+                    self.load_error = None;
+                    match config::save(&self.path, &self.cfg) {
+                        Ok(()) => self.saved = self.cfg.clone(),
+                        Err(e) => self.error = Some(format!("{e:#}")),
+                    }
+                }
+            });
+        }
+        if let Some(e) = &self.desktop_error {
+            banner(ui, |ui| {
+                ui.label(format!("{e}. You can still look at and edit presets."));
+            });
+        }
+        if self.demo {
+            banner(ui, |ui| {
+                ui.label("Demo: these screens and apps are made up, and no real window moves.");
+            });
+        }
+        if let Some((name, _)) = &self.job {
+            banner(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Putting {name} in place. Apps that are starting can take a few seconds."));
+                });
+            });
+        }
+        if let Some((name, outcomes)) = self.report.clone() {
+            let problems: Vec<&Outcome> = outcomes.iter().filter(|o| !matches!(o, Outcome::Placed { .. })).collect();
+            let fill = if problems.is_empty() { Some(theme::GOOD) } else { None };
+            banner_with(ui, fill, |ui| {
+                ui.horizontal(|ui| {
+                    let placed = outcomes.len() - problems.len();
+                    let started = outcomes.iter().filter(|o| matches!(o, Outcome::Placed { launched: true, .. })).count();
+                    let mut text = format!("{name}: {placed} of {} windows in place", outcomes.len());
+                    if started > 0 {
+                        text.push_str(&format!(", {started} of them started"));
+                    }
+                    ui.label(RichText::new(text + ".").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(icon::X).on_hover_text("Close").clicked() {
+                            self.report = None;
+                        }
+                    });
+                });
+                for p in problems {
+                    ui.label(RichText::new(p.to_string()).small());
+                }
+            });
+        }
+    }
+
+    fn screens_page(&mut self, ui: &mut egui::Ui) {
+        heading(ui, icon::MONITOR, "Screens", "Your screens as Windows arranges them, with the apps that are open on them now.");
+        let items: Vec<map::Item> = self
+            .windows
+            .iter()
+            // Windows lists the front window first; draw it last.
+            .rev()
+            .filter(|w| w.state != WindowState::Minimized)
+            .map(|w| map::Item { rect: w.rect, label: map::app_name(w.exe_name()).to_string(), highlighted: false })
+            .collect();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            theme::card(ui, |ui| {
+                map::show(ui, &self.monitors, &items, 320.0);
+            });
+            for (i, m) in self.monitors.iter().enumerate() {
+                let title = if m.primary { format!("Screen {} · main", i + 1) } else { format!("Screen {}", i + 1) };
+                let on_it = self.windows.iter().filter(|w| m.bounds.contains(w.rect.center())).count();
+                theme::section(ui, icon::MONITOR, &title, "", |ui| {
+                    ui.label(format!("{} × {}, {} open {}", m.bounds.width, m.bounds.height, on_it, if on_it == 1 { "window" } else { "windows" }));
+                    ui.label(RichText::new(format!("{} at {}, {}", m.device, m.bounds.x, m.bounds.y)).small().weak());
+                });
+            }
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        heading(ui, icon::GEAR_SIX, "Settings", "How presets are put back.");
+        let s = &mut self.cfg.settings;
+        theme::section(ui, icon::ROCKET_LAUNCH, "Apps that aren't open", "", |ui| {
+            ui.checkbox(&mut s.launch_missing, "Start them when a preset needs them");
+            ui.add_enabled_ui(s.launch_missing, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Wait for their window up to");
+                    ui.add(egui::Slider::new(&mut s.launch_timeout_secs, 5..=120).suffix(" s"));
+                });
+            });
+        });
+        theme::section(ui, icon::TERMINAL_WINDOW, "Shortcuts", "Put a preset behind a desktop shortcut, a hotkey tool or a script.", |ui| {
+            let name = self.cfg.presets.first().map_or("Coding", |p| p.name.as_str());
+            ui.label(RichText::new(format!("paneful apply \"{name}\"")).monospace());
+        });
+        theme::section(ui, icon::FILE_TEXT, "Presets file", "Plain text. You can edit it by hand, or copy it to another computer.", |ui| {
+            ui.label(RichText::new(self.path.display().to_string()).monospace().small());
+            if ui.button(format!("{}  Show it", icon::FOLDER_OPEN)).clicked()
+                && let Some(dir) = self.path.parent()
+            {
+                let _ = std::fs::create_dir_all(dir);
+                self.error = platform::open(dir).err().map(|e| e.to_string());
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.show(ui);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.save();
+    }
+}
+
+fn banner(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    banner_with(ui, None, content)
+}
+
+/// A strip across the top. `tint` colours it instead of the usual warning yellow.
+fn banner_with(ui: &mut egui::Ui, tint: Option<Color32>, content: impl FnOnce(&mut egui::Ui)) {
+    let dark = ui.visuals().dark_mode;
+    let fill = match tint {
+        Some(c) => c.gamma_multiply(if dark { 0.35 } else { 0.2 }),
+        None if dark => Color32::from_rgb(72, 54, 18),
+        None => Color32::from_rgb(255, 240, 205),
+    };
+    egui::Frame::new().fill(fill).corner_radius(6).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        content(ui);
+    });
+    ui.add_space(8.0);
+}
+
+/// Page title with one line of help.
+fn heading(ui: &mut egui::Ui, icon: &str, title: &str, help: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(22.0).color(theme::ACCENT));
+        ui.heading(title);
+    });
+    ui.label(RichText::new(help).weak());
+    ui.add_space(10.0);
+}
