@@ -119,6 +119,7 @@ mod tests {
                     state: WindowState::Normal,
                     launch: Some(Launch { path: r"C:\Code\Code.exe".into(), args: vec![] }),
                     tabs: vec![],
+                    title: String::new(),
                 }],
             }],
         }

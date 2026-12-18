@@ -136,6 +136,10 @@ struct ExtReport {
 
 #[derive(Deserialize)]
 struct ExtWindow {
+    left: Option<i32>,
+    top: Option<i32>,
+    width: Option<i32>,
+    height: Option<i32>,
     #[serde(default)]
     tabs: Vec<ExtTab>,
 }
@@ -151,7 +155,7 @@ struct ExtTab {
 }
 
 /// The extension's report. Its window bounds are in the browser's scaled units, not
-/// screen pixels, so they are left out: windows pair by the title of the tab in front.
+/// screen pixels; [`pair`] allows for that.
 pub fn parse_extension(bytes: &[u8]) -> Result<Vec<BrowserWindow>> {
     let report: ExtReport = serde_json::from_slice(bytes)?;
     Ok(report
@@ -159,8 +163,12 @@ pub fn parse_extension(bytes: &[u8]) -> Result<Vec<BrowserWindow>> {
         .into_iter()
         .map(|w| {
             let active = w.tabs.iter().position(|t| t.active).unwrap_or(0);
-            let tabs = w.tabs.into_iter().map(|t| Tab { url: t.url, title: t.title }).collect();
-            BrowserWindow { bounds: None, active, tabs }
+            let tabs: Vec<Tab> = w.tabs.into_iter().map(|t| Tab { url: t.url, title: t.title }).collect();
+            let bounds = match (w.left, w.top, w.width, w.height) {
+                (Some(x), Some(y), Some(width), Some(height)) => Some(Rect::new(x, y, width, height)),
+                _ => None,
+            };
+            BrowserWindow { bounds, active, tabs }
         })
         .collect())
 }
@@ -183,44 +191,50 @@ fn newest_session(dir: &Path) -> Option<PathBuf> {
 /// tab in front, then by position, then in order. Returns, for each OS window, the
 /// index of its browser window.
 pub fn pair(os: &[&Window], browser: &[BrowserWindow]) -> Vec<Option<usize>> {
-    let mut taken = vec![false; browser.len()];
-    let mut out = vec![None; os.len()];
-    // Titles first: "Inbox - Google Chrome" starts with the active tab's title.
-    for (i, w) in os.iter().enumerate() {
-        let found = browser.iter().enumerate().find(|(j, b)| !taken[*j] && !b.active_title().is_empty() && w.title.starts_with(b.active_title()));
-        if let Some((j, _)) = found {
-            taken[j] = true;
-            out[i] = Some(j);
+    // Browsers report bounds in their own scaled units (screen pixels divided by the
+    // display scale), so try the usual scales and keep the one that fits best.
+    let scales = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
+    let mut best: Option<(i64, Vec<Option<usize>>)> = None;
+    for scale in scales {
+        let (cost, out) = pair_at(os, browser, scale);
+        if best.as_ref().is_none_or(|(c, _)| cost < *c) {
+            best = Some((cost, out));
+        }
+        if browser.iter().all(|b| b.bounds.is_none()) {
+            break;
         }
     }
-    // Then the nearest saved position.
+    best.map(|(_, out)| out).unwrap_or_default()
+}
+
+/// Pair at one scale: by title and distance together, closest pairs first. Returns the
+/// summed distance of the pairs made by position, and the pairing.
+fn pair_at(os: &[&Window], browser: &[BrowserWindow], scale: f64) -> (i64, Vec<Option<usize>>) {
+    let mut pairs: Vec<(bool, i64, usize, usize)> = Vec::new();
     for (i, w) in os.iter().enumerate() {
-        if out[i].is_some() {
-            continue;
-        }
         let (cx, cy) = w.rect.center();
-        let nearest = browser
-            .iter()
-            .enumerate()
-            .filter(|(j, b)| !taken[*j] && b.bounds.is_some())
-            .min_by_key(|(_, b)| {
-                let (bx, by) = b.bounds.unwrap().center();
-                (i64::from(bx - cx)).pow(2) + (i64::from(by - cy)).pow(2)
-            })
-            .map(|(j, _)| j);
-        if let Some(j) = nearest {
-            taken[j] = true;
+        for (j, b) in browser.iter().enumerate() {
+            let titled = !b.active_title().is_empty() && w.title.starts_with(b.active_title());
+            let distance = b.bounds.map_or(i64::MAX / 4, |r| {
+                let (bx, by) = r.center();
+                let (bx, by) = ((f64::from(bx) * scale) as i64, (f64::from(by) * scale) as i64);
+                (bx - i64::from(cx)).pow(2) + (by - i64::from(cy)).pow(2)
+            });
+            pairs.push((!titled, distance, i, j));
+        }
+    }
+    pairs.sort();
+    let mut out = vec![None; os.len()];
+    let mut taken = vec![false; browser.len()];
+    let mut cost = 0i64;
+    for (_, distance, i, j) in pairs {
+        if out[i].is_none() && !taken[j] {
             out[i] = Some(j);
-        }
-    }
-    // Whatever is left, in order.
-    for slot in out.iter_mut().filter(|s| s.is_none()) {
-        if let Some(j) = taken.iter().position(|t| !t) {
             taken[j] = true;
-            *slot = Some(j);
+            cost = cost.saturating_add(distance.min(i64::MAX / 4));
         }
     }
-    out
+    (cost, out)
 }
 
 // ---- Chromium ----
@@ -581,5 +595,14 @@ mod tests {
         assert_eq!(w[0].tabs.len(), 2);
         assert_eq!(w[0].active_title(), "B");
         assert!(w[1].tabs.is_empty());
+    }
+
+    #[test]
+    fn same_titles_pair_by_scaled_position() {
+        // Two windows both showing "New Tab", reported at 150% scale.
+        let a = os(1, "New Tab - Google Chrome", Rect::new(3840, 0, 1920, 1000));
+        let b = os(2, "New Tab - Google Chrome", Rect::new(0, 0, 1920, 1000));
+        let browser = [bw("New Tab", Some(Rect::new(0, 0, 1280, 667))), bw("New Tab", Some(Rect::new(2560, 0, 1280, 667)))];
+        assert_eq!(pair(&[&a, &b], &browser), vec![Some(1), Some(0)]);
     }
 }

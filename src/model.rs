@@ -176,6 +176,10 @@ pub struct WindowRule {
     /// For a browser: the tabs to open when the window has to be opened.
     #[serde(default, rename = "tab", skip_serializing_if = "Vec::is_empty")]
     pub tabs: Vec<Tab>,
+    /// The window's title when it was saved. Only a hint to tell windows of one app
+    /// apart: unlike `title_contains`, a window with another title still fits.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 /// A named arrangement of app windows across monitors.

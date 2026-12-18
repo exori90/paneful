@@ -57,6 +57,7 @@ pub fn rule_for(w: &Window, monitors: &[Monitor]) -> Option<WindowRule> {
         state: w.state,
         launch: Some(Launch { path: w.exe_path.clone(), args: Vec::new() }),
         tabs: Vec::new(),
+        title: w.title.clone(),
     })
 }
 
@@ -283,7 +284,7 @@ fn match_windows<'a>(
             if rule.app.title_contains.is_some() != specific {
                 continue;
             }
-            let target = resolve_monitor(monitors, &rule.monitor).map(|m| rule.placement.to_rect(m.work_area).center());
+            let target = resolve_monitor(monitors, &rule.monitor).map(|m| rule.placement.to_rect(m.work_area));
             for (k, w) in windows.iter().enumerate() {
                 if used.contains(&w.id) || !rule.app.matches(w) {
                     continue;
@@ -292,13 +293,28 @@ fn match_windows<'a>(
                 if known.get(i).copied().flatten() == Some(w.id) {
                     score += 1000;
                 }
-                if let Some(now) = open_tabs.get(&w.id) {
-                    score += 10 * rule.tabs.iter().filter(|t| !t.url.is_empty() && now.iter().any(|n| same_url(&n.url, &t.url))).count() as i64;
+                match open_tabs.get(&w.id) {
+                    // Share of the tabs both have: a window with many tabs also open in
+                    // another one still goes to the rule it matches best.
+                    Some(now) if !rule.tabs.is_empty() => score += (100.0 * tab_overlap(&rule.tabs, now)).round() as i64,
+                    _ => {
+                        if rule.tabs.iter().any(|t| !t.title.is_empty() && w.title.starts_with(&t.title)) {
+                            score += 5;
+                        }
+                    }
                 }
-                if rule.tabs.iter().any(|t| !t.title.is_empty() && w.title.starts_with(&t.title)) {
-                    score += 5;
+                if !rule.title.is_empty() {
+                    score += if w.title == rule.title { 60 } else { (40.0 * title_likeness(&w.title, &rule.title)).round() as i64 };
                 }
-                let distance = target.map_or(0, |(tx, ty)| {
+                // Same size as its spot: for windows that can't be resized, the best clue.
+                if let Some(t) = target
+                    && rule.state == WindowState::Normal
+                    && near(w.rect.width, t.width)
+                    && near(w.rect.height, t.height)
+                {
+                    score += 30;
+                }
+                let distance = target.map(|t| t.center()).map_or(0, |(tx, ty)| {
                     let (cx, cy) = w.rect.center();
                     i64::from(tx - cx).pow(2) + i64::from(ty - cy).pow(2)
                 });
@@ -334,6 +350,32 @@ fn save_remembered(path: &Path, r: &Remembered) -> Result<()> {
     }
     std::fs::write(path, serde_json::to_string(r)?)?;
     Ok(())
+}
+
+/// Within 3% (and a few pixels for frame rounding).
+fn near(a: i32, b: i32) -> bool {
+    (a - b).abs() <= 8.max(b.abs() * 3 / 100)
+}
+
+/// Shared tabs over all tabs of both, by address.
+fn tab_overlap(saved: &[Tab], now: &[Tab]) -> f64 {
+    let shared = saved.iter().filter(|t| !t.url.is_empty() && now.iter().any(|n| same_url(&n.url, &t.url))).count();
+    let all = saved.len() + now.len() - shared;
+    if all == 0 { 0.0 } else { shared as f64 / all as f64 }
+}
+
+/// How alike two titles are, 0 to 1: the shared start and end over the longer one.
+/// "notes.txt - Notepad" and "notes.txt* - Notepad" are close; two different
+/// documents of one app share only the app name.
+fn title_likeness(a: &str, b: &str) -> f64 {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let longest = a.len().max(b.len());
+    if longest == 0 {
+        return 0.0;
+    }
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = a.iter().rev().zip(b.iter().rev()).take(a.len().min(b.len()) - start).take_while(|(x, y)| x == y).count();
+    (start + end) as f64 / longest as f64
 }
 
 fn same_url(a: &str, b: &str) -> bool {
@@ -439,6 +481,7 @@ mod tests {
                 state: WindowState::Maximized,
                 launch: Some(Launch { path: r"C:\Apps\slack.exe".into(), args: vec![] }),
                 tabs: vec![],
+                title: String::new(),
             }],
         };
         let out = apply(&d, &preset, &opts()).unwrap();
@@ -459,6 +502,7 @@ mod tests {
             state: WindowState::Normal,
             launch: launch.then(|| Launch { path: exe.into(), args: vec![] }),
             tabs: vec![],
+            title: String::new(),
         };
         let preset = Preset { name: "p".into(), description: None, hotkey: None, windows: vec![rule("a.exe", true), rule("b.exe", false)] };
         let out = apply(&d, &preset, &opts()).unwrap();
@@ -541,6 +585,7 @@ mod tests {
             state: WindowState::Normal,
             launch: None,
             tabs,
+            title: String::new(),
         };
         let preset = Preset {
             name: "p".into(),
@@ -569,6 +614,7 @@ mod tests {
                 state: WindowState::Normal,
                 launch: Some(Launch { path: r"C:\Edge\msedge.exe".into(), args: vec!["--profile-directory=Default".into()] }),
                 tabs: vec![tab("https://a", "A"), tab("https://b", "B")],
+                title: String::new(),
             }],
         };
         apply(&d, &preset, &opts()).unwrap();
@@ -583,6 +629,7 @@ mod tests {
             state: WindowState::Normal,
             launch: None,
             tabs,
+            title: String::new(),
         }
     }
 
@@ -649,5 +696,60 @@ mod tests {
         let ws = d.windows.borrow();
         assert_eq!(ws[0].rect.x, 0, "A back on screen 1");
         assert_eq!(ws[1].rect.x, 1920, "B back on screen 2");
+    }
+
+    fn rule_at(exe: &str, device: &str, placement: Placement, title: &str) -> WindowRule {
+        WindowRule {
+            app: AppMatch { exe: exe.into(), title_contains: None },
+            monitor: MonitorRef { device: Some(device.into()), index: None, primary: false },
+            placement,
+            state: WindowState::Normal,
+            launch: None,
+            tabs: vec![],
+            title: title.into(),
+        }
+    }
+
+    fn preset_of(windows: Vec<WindowRule>) -> Preset {
+        Preset { name: "p".into(), description: None, hotkey: None, windows }
+    }
+
+    #[test]
+    fn same_titled_windows_go_by_size() {
+        let d = two_screens();
+        // Same app, same title, and each nearer the other's spot: only the size tells.
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "share.exe", "Share Screen", Rect::new(1920, 0, 400, 300)),
+            FakeDesktop::window(2, "share.exe", "Share Screen", Rect::new(0, 0, 1280, 1440)),
+        ]);
+        let half = Placement { x: 0.0, y: 0.0, width: 0.5, height: 1.0 };
+        let small = Placement::from_rect(Rect::new(0, 0, 400, 300), Rect::new(0, 0, 1920, 1080));
+        let p = preset_of(vec![rule_at("share.exe", "DISPLAY1", small, "Share Screen"), rule_at("share.exe", "DISPLAY2", half, "Share Screen")]);
+        apply(&d, &p, &opts()).unwrap();
+        let ws = d.windows.borrow();
+        assert_eq!((ws[0].rect.x, ws[0].rect.width), (0, 400), "the small one on screen 1");
+        assert_eq!((ws[1].rect.x, ws[1].rect.width), (1920, 1280), "the big one on screen 2");
+    }
+
+    #[test]
+    fn saved_titles_tell_windows_apart() {
+        let d = two_screens();
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "notepad.exe", "b.txt - Notepad", Rect::new(0, 0, 960, 1040)),
+            FakeDesktop::window(2, "notepad.exe", "a.txt - Notepad", Rect::new(1920, 0, 960, 1040)),
+        ]);
+        let half = Placement { x: 0.0, y: 0.0, width: 0.5, height: 1.0 };
+        let p = preset_of(vec![rule_at("notepad.exe", "DISPLAY1", half, "a.txt - Notepad"), rule_at("notepad.exe", "DISPLAY2", half, "b.txt - Notepad")]);
+        apply(&d, &p, &opts()).unwrap();
+        let ws = d.windows.borrow();
+        assert_eq!(ws[1].rect.x, 0, "a.txt on screen 1");
+        assert_eq!(ws[0].rect.x, 1920, "b.txt on screen 2");
+    }
+
+    #[test]
+    fn titles_compare_by_start_and_end() {
+        assert!(title_likeness("notes.txt - Notepad", "notes.txt* - Notepad") > 0.9);
+        assert!(title_likeness("a.txt - Notepad", "b.txt - Notepad") < title_likeness("a.txt - Notepad", "a.txt* - Notepad"));
+        assert_eq!(title_likeness("", ""), 0.0);
     }
 }
