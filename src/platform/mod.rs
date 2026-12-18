@@ -9,7 +9,7 @@ use crate::model::{Launch, Monitor, Rect, Window, WindowState};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{attach_console, open};
+pub use windows::{attach_console, background_running, claim_background, open, set_start_with_windows, start_background};
 
 /// In-memory desktop, for tests and for `--demo`.
 pub mod fake;
@@ -44,6 +44,21 @@ pub fn native() -> Result<Box<dyn Desktop>> {
 
 #[cfg(not(windows))]
 pub fn attach_console() {}
+
+#[cfg(not(windows))]
+pub fn background_running() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn start_background() -> Result<()> {
+    anyhow::bail!("running in the background only works on Windows so far")
+}
+
+#[cfg(not(windows))]
+pub fn set_start_with_windows(_on: bool) -> Result<()> {
+    anyhow::bail!("starting with the computer only works on Windows so far")
+}
 
 /// Show a file or folder in the file manager.
 #[cfg(not(windows))]

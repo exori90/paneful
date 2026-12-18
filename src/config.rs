@@ -14,11 +14,18 @@ pub struct Settings {
     pub launch_missing: bool,
     /// How long to wait for a started app to open its window.
     pub launch_timeout_secs: u64,
+    /// Keep a tray icon running for hotkeys, started with Windows.
+    pub run_in_background: bool,
+    /// Apply this preset when Windows starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_preset: Option<String>,
+    /// Seconds to wait after signing in before applying it, so other apps can start.
+    pub startup_delay_secs: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { launch_missing: true, launch_timeout_secs: 20 }
+        Self { launch_missing: true, launch_timeout_secs: 20, run_in_background: false, startup_preset: None, startup_delay_secs: 10 }
     }
 }
 
@@ -39,8 +46,10 @@ impl Config {
     pub fn upsert(&mut self, preset: Preset) {
         match self.presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&preset.name)) {
             Some(existing) => {
+                // A new capture keeps what was set by hand.
                 let description = existing.description.take();
-                *existing = Preset { description: preset.description.or(description), ..preset };
+                let hotkey = existing.hotkey.take();
+                *existing = Preset { description: preset.description.or(description), hotkey: preset.hotkey.or(hotkey), ..preset };
             }
             None => self.presets.push(preset),
         }
@@ -94,6 +103,7 @@ mod tests {
             presets: vec![Preset {
                 name: "Coding".into(),
                 description: Some("Editor left, browser right".into()),
+                hotkey: Some("Ctrl+Alt+1".into()),
                 windows: vec![WindowRule {
                     app: AppMatch { exe: "Code.exe".into(), title_contains: None },
                     monitor: MonitorRef { device: Some(r"\\.\DISPLAY1".into()), index: Some(0), primary: false },
@@ -146,7 +156,7 @@ mod tests {
     #[test]
     fn upsert_replaces_by_name_and_keeps_description() {
         let mut cfg = sample();
-        cfg.upsert(Preset { name: "coding".into(), description: None, windows: vec![] });
+        cfg.upsert(Preset { name: "coding".into(), description: None, hotkey: None, windows: vec![] });
         assert_eq!(cfg.presets.len(), 1);
         assert!(cfg.presets[0].windows.is_empty());
         assert_eq!(cfg.presets[0].description.as_deref(), Some("Editor left, browser right"));

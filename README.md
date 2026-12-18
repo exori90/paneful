@@ -14,6 +14,11 @@ Apps in a preset that aren't open are started first. For Windows 10 and 11.
   go back to their own place, found by the tab they show.
 - **Editor:** pick the screen for each app, snap it to a half, third or quarter, or type an
   exact position. Choose whether it shows maximized, and what to start when it isn't open.
+- **Hotkeys:** give a preset keys like `Ctrl+Alt+1` and apply it from any program.
+- **When Windows starts:** apply a preset of your choice once you've signed in, after a
+  short wait for your other startup apps.
+- **Tray icon:** with *Run in the background* on, Paneful sits next to the clock with your
+  presets in its menu. It starts with Windows; turning the setting off stops it.
 - **Screens:** your monitors as Windows arranges them, with the windows open on them now.
 - **From the command line:** `paneful apply "Coding"` puts a preset in place without the
   window, for a desktop shortcut or a hotkey tool.
@@ -51,6 +56,7 @@ paneful list                 the saved presets
 paneful monitors             the connected screens
 paneful windows              the windows Paneful can move
 paneful --demo               try the window with made-up screens and apps
+paneful --background         the tray icon, for hotkeys (what Windows starts)
 ```
 
 Presets are kept in `%APPDATA%\paneful\presets.toml`, a plain text file you can edit by hand.
@@ -61,7 +67,8 @@ Presets are kept in `%APPDATA%\paneful\presets.toml`, a plain text file you can 
 cargo build --release
 ```
 
-`target\release\paneful.exe` is the whole app. It also builds and runs on Linux, where
+`target\release\paneful.exe` is the whole app. Keep it where it is once you turn on
+*Run in the background*: Windows starts it from that place. It also builds and runs on Linux, where
 only `--demo` does anything so far.
 
 ## Not yet
@@ -70,4 +77,3 @@ only `--demo` does anything so far.
   they can't be told apart or started yet and are left out.
 - Windows of programs that run as administrator can only be moved when Paneful runs as
   administrator too.
-- No tray icon or hotkeys of its own yet.

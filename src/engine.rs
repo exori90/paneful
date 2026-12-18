@@ -43,7 +43,7 @@ pub fn capture(desktop: &dyn Desktop, name: &str, opts: &CaptureOptions) -> Resu
             rules.push(rule);
         }
     }
-    Ok(Preset { name: name.to_string(), description: None, windows: rules })
+    Ok(Preset { name: name.to_string(), description: None, hotkey: None, windows: rules })
 }
 
 /// A rule that puts `w` back where it is now.
@@ -325,6 +325,7 @@ mod tests {
         let preset = Preset {
             name: "p".into(),
             description: None,
+            hotkey: None,
             windows: vec![WindowRule {
                 app: AppMatch { exe: "slack.exe".into(), title_contains: None },
                 monitor: MonitorRef { index: Some(1), ..Default::default() },
@@ -353,7 +354,7 @@ mod tests {
             launch: launch.then(|| Launch { path: exe.into(), args: vec![] }),
             tabs: vec![],
         };
-        let preset = Preset { name: "p".into(), description: None, windows: vec![rule("a.exe", true), rule("b.exe", false)] };
+        let preset = Preset { name: "p".into(), description: None, hotkey: None, windows: vec![rule("a.exe", true), rule("b.exe", false)] };
         let out = apply(&d, &preset, &opts()).unwrap();
         assert_eq!(out[0], Outcome::TimedOut { exe: "a.exe".into() });
         assert_eq!(out[1], Outcome::NotRunning { exe: "b.exe".into() });
@@ -438,6 +439,7 @@ mod tests {
         let preset = Preset {
             name: "p".into(),
             description: None,
+            hotkey: None,
             windows: vec![rule("DISPLAY1", vec![tab("https://mail", "Inbox")]), rule("DISPLAY2", vec![tab("https://docs", "Docs")])],
         };
         apply(&d, &preset, &opts()).unwrap();
@@ -453,6 +455,7 @@ mod tests {
         let preset = Preset {
             name: "p".into(),
             description: None,
+            hotkey: None,
             windows: vec![WindowRule {
                 app: AppMatch { exe: "msedge.exe".into(), title_contains: None },
                 monitor: MonitorRef::default(),

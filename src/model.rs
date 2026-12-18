@@ -184,6 +184,9 @@ pub struct Preset {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Keys that apply it from any program, like `Ctrl+Alt+1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
     #[serde(default, rename = "window")]
     pub windows: Vec<WindowRule>,
 }

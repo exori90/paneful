@@ -283,3 +283,83 @@ pub fn attach_console() {
     // SAFETY: no pointers involved; fails harmlessly without a parent console.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
+
+const BACKGROUND_MUTEX: &str = "Local\\paneful-background";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Paneful";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Being the one background app. Released when dropped.
+pub struct Claim(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// `None` when another background app already runs.
+pub fn claim_background() -> Option<Claim> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = wide(BACKGROUND_MUTEX);
+    // SAFETY: valid NUL-terminated name; the handle is owned by the Claim.
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return None;
+        }
+        Some(Claim(h))
+    }
+}
+
+pub fn background_running() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name = wide(BACKGROUND_MUTEX);
+    // SAFETY: valid NUL-terminated name; the handle is closed at once.
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+/// Start `paneful --background` now.
+pub fn start_background() -> Result<()> {
+    Command::new(std::env::current_exe()?).arg("--background").spawn()?;
+    Ok(())
+}
+
+/// Start the background app when this user signs in, or stop doing so.
+pub fn set_start_with_windows(on: bool) -> Result<()> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    // SAFETY: NUL-terminated strings; the data length counts its bytes with the NUL.
+    let status = unsafe {
+        if on {
+            let command = format!("\"{}\" --background --startup", std::env::current_exe()?.display());
+            let data = wide(&command);
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32)
+        } else {
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) {
+                2 => 0, // ERROR_FILE_NOT_FOUND: already off
+                s => s,
+            }
+        }
+    };
+    if status != 0 {
+        bail!("Windows refused to change what starts with it (error {status})");
+    }
+    Ok(())
+}

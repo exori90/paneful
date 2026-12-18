@@ -6,6 +6,7 @@ use egui_phosphor::regular as icon;
 use super::{App, heading, map, theme};
 use crate::browsers::{self, Tab};
 use crate::engine::{self, resolve_monitor};
+use crate::hotkey;
 use crate::model::{Launch, Monitor, MonitorRef, Placement, Preset, Window, WindowRule, WindowState};
 
 #[derive(Default)]
@@ -18,6 +19,9 @@ pub struct State {
     hovered_rule: Option<usize>,
     /// "Delete" was clicked once.
     confirm_delete: bool,
+    /// Waiting for the keys of this preset's hotkey.
+    pub recording: Option<usize>,
+    hotkey_problem: Option<String>,
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -113,7 +117,12 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
                         if let Some(d) = p.description.as_deref().filter(|d| !d.is_empty()) {
                             ui.label(RichText::new(d).weak());
                         }
-                        ui.label(RichText::new(summary(p)).small().weak());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(summary(p)).small().weak());
+                            if let Some(k) = &p.hotkey {
+                                ui.label(RichText::new(format!("{}  {k}", icon::KEYBOARD)).small().color(theme::ACCENT));
+                            }
+                        });
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let busy = app.job.is_some();
@@ -152,16 +161,23 @@ fn editor(app: &mut App, ui: &mut egui::Ui, index: usize) {
     });
     ui.add_space(6.0);
 
+    let old_name = app.cfg.presets[index].name.clone();
     let preset = &mut app.cfg.presets[index];
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon::SQUARES_FOUR).size(22.0).color(theme::ACCENT));
         ui.add(egui::TextEdit::singleline(&mut preset.name).font(egui::TextStyle::Heading).desired_width(320.0).hint_text("Name"));
     });
+    if preset.name != old_name && app.cfg.settings.startup_preset.as_deref() == Some(old_name.as_str()) {
+        app.cfg.settings.startup_preset = Some(app.cfg.presets[index].name.clone());
+    }
+    let preset = &mut app.cfg.presets[index];
     let mut description = preset.description.clone().unwrap_or_default();
     if ui.add(egui::TextEdit::singleline(&mut description).desired_width(f32::INFINITY).hint_text("What it is for (optional)")).changed() {
         preset.description = Some(description).filter(|d| !d.trim().is_empty());
     }
+    hotkey_row(app, ui, index);
     ui.add_space(6.0);
+    let preset = &mut app.cfg.presets[index];
 
     // Actions on the whole preset.
     let mut apply = false;
@@ -200,7 +216,10 @@ fn editor(app: &mut App, ui: &mut egui::Ui, index: usize) {
     ui.add_space(8.0);
 
     if delete {
-        app.cfg.presets.remove(index);
+        let gone = app.cfg.presets.remove(index);
+        if app.cfg.settings.startup_preset.as_deref() == Some(gone.name.as_str()) {
+            app.cfg.settings.startup_preset = None;
+        }
         app.presets.editing = None;
         return;
     }
@@ -450,4 +469,87 @@ fn tabs_editor(ui: &mut egui::Ui, tabs: &mut Vec<Tab>, i: usize) {
         }
     });
     ui.data_mut(|d| d.insert_temp(id, url));
+}
+
+/// Take the next key press while a hotkey is being recorded, before any widget sees it.
+pub fn record_hotkey(app: &mut App, ui: &egui::Ui) {
+    let Some(index) = app.presets.recording else { return };
+    let pressed = ui.input_mut(|i| {
+        let mut found = None;
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, pressed, modifiers, .. } => {
+                // Ctrl, Alt and Shift come as keys of their own; wait for the real one.
+                let modifier = ["Control", "Alt", "Shift", "Meta", "Super"].iter().any(|m| format!("{key:?}").starts_with(m));
+                if *pressed && !modifier && found.is_none() {
+                    found = Some((*key, *modifiers));
+                }
+                false
+            }
+            egui::Event::Text(_) => false,
+            _ => true,
+        });
+        found
+    });
+    let Some((key, m)) = pressed else { return };
+    if key == egui::Key::Escape {
+        app.presets.recording = None;
+        return;
+    }
+    let mods = hotkey::Mods { ctrl: m.ctrl || m.command, alt: m.alt, shift: m.shift, win: false };
+    // egui's names, in the words the hotkey text uses.
+    let name = match key {
+        egui::Key::ArrowUp => "ArrowUp",
+        egui::Key::ArrowDown => "ArrowDown",
+        egui::Key::ArrowLeft => "ArrowLeft",
+        egui::Key::ArrowRight => "ArrowRight",
+        egui::Key::Equals => "Equal",
+        egui::Key::OpenBracket => "BracketLeft",
+        egui::Key::CloseBracket => "BracketRight",
+        egui::Key::Backtick => "Backquote",
+        k => k.name(),
+    };
+    let Some(text) = hotkey::format(mods, name) else {
+        app.presets.hotkey_problem = Some("That key can't be a hotkey.".into());
+        return;
+    };
+    if let Some(p) = hotkey::problem(&text) {
+        app.presets.hotkey_problem = Some(p.into());
+        return;
+    }
+    if let Some(other) = app.cfg.presets.iter().enumerate().find(|(i, p)| *i != index && p.hotkey.as_deref() == Some(text.as_str())) {
+        app.presets.hotkey_problem = Some(format!("{text} already applies {}.", other.1.name));
+        return;
+    }
+    app.cfg.presets[index].hotkey = Some(text);
+    app.presets.recording = None;
+    app.presets.hotkey_problem = None;
+}
+
+fn hotkey_row(app: &mut App, ui: &mut egui::Ui, index: usize) {
+    let recording = app.presets.recording == Some(index);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::KEYBOARD).size(18.0).color(theme::ACCENT));
+        let current = app.cfg.presets[index].hotkey.clone();
+        let text = match (&current, recording) {
+            (_, true) => "Press the keys now...".to_string(),
+            (Some(k), false) => k.clone(),
+            (None, false) => "Set a hotkey".to_string(),
+        };
+        let b = ui.add(egui::Button::new(text).selected(recording).min_size([180.0, 30.0].into()));
+        if b.on_hover_text("Applies this preset from any program. Esc stops recording.").clicked() {
+            app.presets.recording = (!recording).then_some(index);
+            app.presets.hotkey_problem = None;
+        }
+        if current.is_some() && !recording && ui.button("Remove").clicked() {
+            app.cfg.presets[index].hotkey = None;
+        }
+        if let Some(p) = &app.presets.hotkey_problem {
+            ui.colored_label(ui.visuals().error_fg_color, p);
+        } else if current.is_some() && !app.background_running && !app.demo {
+            ui.label(RichText::new("Works while Paneful runs in the background.").small().weak());
+            if ui.small_button("Turn it on").clicked() {
+                app.turn_on_background();
+            }
+        }
+    });
 }

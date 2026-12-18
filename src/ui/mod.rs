@@ -40,6 +40,7 @@ pub fn run(path: PathBuf, demo: bool) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_app_id("paneful")
+            .with_icon(egui::IconData { rgba: crate::icon::rgba(64), width: 64, height: 64 })
             .with_inner_size([1000.0, 720.0])
             .with_min_inner_size([820.0, 520.0]),
         ..Default::default()
@@ -77,6 +78,8 @@ pub struct App {
     job: Option<(String, Receiver<Result<Vec<Outcome>>>)>,
     /// What happened the last time a preset was applied.
     report: Option<(String, Vec<Outcome>)>,
+    /// The tray app is running, for hotkeys and startup.
+    background_running: bool,
 }
 
 impl App {
@@ -111,10 +114,40 @@ impl App {
             looked_at: None,
             job: None,
             report: None,
+            background_running: false,
+        }
+        .keep_startup_entry()
+    }
+
+    /// Windows starts the background app from where this exe is now, in case it moved.
+    fn keep_startup_entry(mut self) -> Self {
+        if !self.demo && self.cfg.settings.run_in_background {
+            self.error = platform::set_start_with_windows(true).err().map(|e| e.to_string());
+        }
+        self
+    }
+
+    /// Run in the tray from now on and whenever Windows starts.
+    fn turn_on_background(&mut self) {
+        self.cfg.settings.run_in_background = true;
+        // The background app reads this setting when it starts.
+        self.save();
+        let started = platform::set_start_with_windows(true).and_then(|()| if self.background_running { Ok(()) } else { platform::start_background() });
+        match started {
+            Ok(()) => self.background_running = true,
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
+    /// The background app quits by itself once it sees the setting off in the file.
+    fn turn_off_background(&mut self) {
+        self.cfg.settings.run_in_background = false;
+        self.save();
+        self.error = platform::set_start_with_windows(false).err().map(|e| e.to_string());
+    }
+
     fn look(&mut self) {
+        self.background_running = !self.demo && platform::background_running();
         let Some(d) = &self.desktop else { return };
         match d.monitors().and_then(|m| Ok((m, d.windows()?))) {
             Ok((m, w)) => {
@@ -225,6 +258,7 @@ impl App {
         self.poll_job();
 
         let before = self.cfg.clone();
+        presets::record_hotkey(self, ui);
         egui::Panel::left("nav").exact_size(176.0).resizable(false).show(ui, |ui| self.nav(ui));
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(20)).show(ui, |ui| {
             self.banners(ui);
@@ -366,6 +400,10 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, icon::GEAR_SIX, "Settings", "How presets are put back.");
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_cards(ui));
+    }
+
+    fn settings_cards(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.cfg.settings;
         theme::section(ui, icon::ROCKET_LAUNCH, "Apps that aren't open", "", |ui| {
             ui.checkbox(&mut s.launch_missing, "Start them when a preset needs them");
@@ -375,6 +413,55 @@ impl App {
                     ui.add(egui::Slider::new(&mut s.launch_timeout_secs, 5..=120).suffix(" s"));
                 });
             });
+        });
+        let mut on = self.cfg.settings.run_in_background;
+        theme::section(
+            ui,
+            icon::TRAY,
+            "In the background",
+            "A small icon next to the clock. It makes hotkeys work, applies a preset when Windows starts, and has your presets in its menu.",
+            |ui| {
+                ui.add_enabled_ui(!self.demo, |ui| ui.checkbox(&mut on, "Run in the background, and start with Windows"));
+                if self.cfg.settings.run_in_background {
+                    ui.horizontal(|ui| {
+                        if self.background_running {
+                            ui.label(RichText::new(format!("{}  Running", icon::CHECK_CIRCLE)).color(theme::GOOD));
+                        } else {
+                            ui.label(RichText::new("Not running right now.").weak());
+                            if ui.button("Start it").clicked() {
+                                self.turn_on_background();
+                            }
+                        }
+                    });
+                }
+            },
+        );
+        if on != self.cfg.settings.run_in_background {
+            if on { self.turn_on_background() } else { self.turn_off_background() }
+        }
+        let names: Vec<String> = self.cfg.presets.iter().map(|p| p.name.clone()).collect();
+        let s = &mut self.cfg.settings;
+        theme::section(ui, icon::POWER, "When Windows starts", "Put a preset in place once you've signed in.", |ui| {
+            ui.add_enabled_ui(s.run_in_background, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Apply");
+                    let shown = s.startup_preset.clone().unwrap_or_else(|| "Nothing".into());
+                    egui::ComboBox::from_id_salt("startup").width(240.0).selected_text(shown).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.startup_preset, None, "Nothing");
+                        for n in &names {
+                            ui.selectable_value(&mut s.startup_preset, Some(n.clone()), n);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("after");
+                    ui.add(egui::Slider::new(&mut s.startup_delay_secs, 0..=120).suffix(" s"));
+                });
+                ui.label(RichText::new("The wait gives apps that start with Windows time to open their windows first.").small().weak());
+            });
+            if !s.run_in_background {
+                ui.label(RichText::new("Needs Paneful to run in the background.").small().weak());
+            }
         });
         theme::section(ui, icon::TERMINAL_WINDOW, "Shortcuts", "Put a preset behind a desktop shortcut, a hotkey tool or a script.", |ui| {
             let name = self.cfg.presets.first().map_or("Coding", |p| p.name.as_str());

@@ -23,6 +23,12 @@ struct Cli {
     /// Open the window with made-up screens and apps, without touching real ones.
     #[arg(long)]
     demo: bool,
+    /// Run in the tray for hotkeys, without a window.
+    #[arg(long)]
+    background: bool,
+    /// With --background: Windows just started, apply the startup preset.
+    #[arg(long, requires = "background")]
+    startup: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -62,12 +68,14 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    if std::env::args_os().len() > 1 {
+    // The background app has no window and nothing to print.
+    if std::env::args_os().len() > 1 && !std::env::args().any(|a| a == "--background") {
         platform::attach_console();
     }
     let cli = Cli::parse();
     let path = cli.config.clone().unwrap_or_else(config::default_path);
     let result = match cli.command {
+        None if cli.background => background(path, cli.startup),
         None => paneful::ui::run(path, cli.demo).map_err(|e| anyhow::anyhow!("{e}")),
         Some(cmd) => run(cmd, path),
     };
@@ -136,6 +144,16 @@ fn run(cmd: Cmd, path: PathBuf) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn background(path: PathBuf, startup: bool) -> Result<()> {
+    paneful::background::run(path, startup)
+}
+
+#[cfg(not(windows))]
+fn background(_: PathBuf, _: bool) -> Result<()> {
+    bail!("running in the background only works on Windows so far")
 }
 
 fn apply_options(cfg: &Config, no_launch: bool, dry_run: bool) -> ApplyOptions {
