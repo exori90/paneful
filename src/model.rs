@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::browsers::Tab;
+
 /// A rectangle in virtual-screen pixels (all monitors share one coordinate space).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
@@ -171,6 +173,9 @@ pub struct WindowRule {
     /// Start the app when no matching window exists. `None` means skip it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<Launch>,
+    /// For a browser: the tabs to open when the window has to be opened.
+    #[serde(default, rename = "tab", skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<Tab>,
 }
 
 /// A named arrangement of app windows across monitors.

@@ -1,11 +1,12 @@
 //! Capturing the current layout into a preset, and applying a preset to the desktop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::browsers::{self, Tab};
 use crate::model::{AppMatch, Launch, Monitor, MonitorRef, Placement, Preset, Window, WindowRule, WindowState};
 use crate::platform::Desktop;
 
@@ -20,11 +21,13 @@ pub struct CaptureOptions {
     pub include_minimized: bool,
 }
 
-/// Turn the windows that are open right now into a preset.
+/// Turn the windows that are open right now into a preset, with the tabs of browser windows.
 pub fn capture(desktop: &dyn Desktop, name: &str, opts: &CaptureOptions) -> Result<Preset> {
     let monitors = desktop.monitors()?;
+    let windows = desktop.windows()?;
+    let tabs = tabs_by_window(desktop, &windows);
     let mut rules = Vec::new();
-    for w in desktop.windows()? {
+    for w in &windows {
         let exe = w.exe_name();
         if !opts.only.is_empty() && !opts.only.iter().any(|o| o.eq_ignore_ascii_case(exe)) {
             continue;
@@ -35,18 +38,46 @@ pub fn capture(desktop: &dyn Desktop, name: &str, opts: &CaptureOptions) -> Resu
         if w.state == WindowState::Minimized && !opts.include_minimized {
             continue;
         }
-        let Some((index, monitor)) = monitor_for_window(&monitors, &w) else {
-            continue;
-        };
-        rules.push(WindowRule {
-            app: AppMatch { exe: exe.to_string(), title_contains: None },
-            monitor: MonitorRef { device: Some(monitor.device.clone()), index: Some(index), primary: false },
-            placement: Placement::from_rect(w.rect, monitor.work_area),
-            state: w.state,
-            launch: Some(Launch { path: w.exe_path.clone(), args: Vec::new() }),
-        });
+        if let Some(mut rule) = rule_for(w, &monitors) {
+            rule.tabs = tabs.get(&w.id).cloned().unwrap_or_default();
+            rules.push(rule);
+        }
     }
     Ok(Preset { name: name.to_string(), description: None, windows: rules })
+}
+
+/// A rule that puts `w` back where it is now.
+pub fn rule_for(w: &Window, monitors: &[Monitor]) -> Option<WindowRule> {
+    let (index, monitor) = monitor_for_window(monitors, w)?;
+    Some(WindowRule {
+        app: AppMatch { exe: w.exe_name().to_string(), title_contains: None },
+        monitor: MonitorRef { device: Some(monitor.device.clone()), index: Some(index), primary: false },
+        placement: Placement::from_rect(w.rect, monitor.work_area),
+        state: w.state,
+        launch: Some(Launch { path: w.exe_path.clone(), args: Vec::new() }),
+        tabs: Vec::new(),
+    })
+}
+
+/// The tabs of each open browser window, by window id, from the browsers' session files.
+pub fn tabs_by_window(desktop: &dyn Desktop, windows: &[Window]) -> HashMap<u64, Vec<Tab>> {
+    let mut out = HashMap::new();
+    let mut exes: Vec<String> = windows.iter().map(|w| w.exe_name().to_ascii_lowercase()).filter(|e| browsers::browser(e).is_some()).collect();
+    exes.sort();
+    exes.dedup();
+    for exe in exes {
+        let saved = desktop.browser_windows(&exe);
+        if saved.is_empty() {
+            continue;
+        }
+        let open: Vec<&Window> = windows.iter().filter(|w| w.exe_name().eq_ignore_ascii_case(&exe)).collect();
+        for (w, j) in open.iter().zip(browsers::pair(&open, &saved)) {
+            if let Some(j) = j {
+                out.insert(w.id, saved[j].tabs.clone());
+            }
+        }
+    }
+    out
 }
 
 /// The monitor whose bounds contain the window's center, else the one it overlaps most.
@@ -132,13 +163,28 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     let mut pending: Vec<usize> = Vec::new();
 
     let windows = desktop.windows()?;
+    // Browser windows that show one of their saved tabs go to their own rule first, so
+    // two browser rules don't swap windows.
+    let mut matched: Vec<Option<&Window>> = vec![None; preset.windows.len()];
+    for (i, rule) in preset.windows.iter().enumerate() {
+        if rule.app.title_contains.is_none() && !rule.tabs.is_empty() {
+            let shows_tab = |w: &Window| rule.tabs.iter().any(|t| !t.title.is_empty() && w.title.starts_with(&t.title));
+            matched[i] = take(&windows, &mut used, |w| rule.app.matches(w) && shows_tab(w));
+        }
+    }
+    for (i, rule) in preset.windows.iter().enumerate() {
+        if matched[i].is_none() {
+            matched[i] = take(&windows, &mut used, |w| rule.app.matches(w));
+        }
+    }
+
     for (i, rule) in preset.windows.iter().enumerate() {
         let exe = rule.app.exe.clone();
         let Some(monitor) = resolve_monitor(&monitors, &rule.monitor) else {
             outcomes[i] = Some(Outcome::NoMonitor { exe });
             continue;
         };
-        if let Some(w) = take_match(&windows, &rule.app, &mut used) {
+        if let Some(w) = matched[i] {
             outcomes[i] = Some(if opts.dry_run {
                 Outcome::WouldPlace { exe, monitor: monitor.device.clone(), launch: false }
             } else {
@@ -147,14 +193,17 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
             continue;
         }
         match (&rule.launch, opts.launch) {
-            (Some(l), true) if opts.dry_run => {
-                let _ = l;
+            (Some(_), true) if opts.dry_run => {
                 outcomes[i] = Some(Outcome::WouldPlace { exe, monitor: monitor.device.clone(), launch: true });
             }
-            (Some(l), true) => match desktop.launch(l) {
-                Ok(()) => pending.push(i),
-                Err(e) => outcomes[i] = Some(Outcome::Failed { exe, error: e.to_string() }),
-            },
+            (Some(l), true) => {
+                let mut l = l.clone();
+                l.args.extend(browsers::launch_args(&rule.app.exe, &rule.tabs));
+                match desktop.launch(&l) {
+                    Ok(()) => pending.push(i),
+                    Err(e) => outcomes[i] = Some(Outcome::Failed { exe, error: e.to_string() }),
+                }
+            }
             _ => outcomes[i] = Some(Outcome::NotRunning { exe }),
         }
     }
@@ -165,7 +214,7 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
         let windows = desktop.windows()?;
         pending.retain(|&i| {
             let rule = &preset.windows[i];
-            match take_match(&windows, &rule.app, &mut used) {
+            match take(&windows, &mut used, |w| rule.app.matches(w)) {
                 Some(w) => {
                     let monitor = resolve_monitor(&monitors, &rule.monitor).expect("resolved above");
                     outcomes[i] = Some(place(desktop, w.id, rule, monitor, true));
@@ -186,8 +235,8 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     Ok(outcomes.into_iter().map(|o| o.expect("every rule has an outcome")).collect())
 }
 
-fn take_match<'a>(windows: &'a [Window], app: &AppMatch, used: &mut HashSet<u64>) -> Option<&'a Window> {
-    let w = windows.iter().find(|w| !used.contains(&w.id) && app.matches(w))?;
+fn take<'a>(windows: &'a [Window], used: &mut HashSet<u64>, fits: impl Fn(&Window) -> bool) -> Option<&'a Window> {
+    let w = windows.iter().find(|w| !used.contains(&w.id) && fits(w))?;
     used.insert(w.id);
     Some(w)
 }
@@ -204,6 +253,7 @@ fn place(desktop: &dyn Desktop, id: u64, rule: &WindowRule, monitor: &Monitor, l
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browsers::BrowserWindow;
     use crate::model::Rect;
     use crate::platform::fake::FakeDesktop;
 
@@ -281,6 +331,7 @@ mod tests {
                 placement: Placement::FULL,
                 state: WindowState::Maximized,
                 launch: Some(Launch { path: r"C:\Apps\slack.exe".into(), args: vec![] }),
+                tabs: vec![],
             }],
         };
         let out = apply(&d, &preset, &opts()).unwrap();
@@ -300,6 +351,7 @@ mod tests {
             placement: Placement::FULL,
             state: WindowState::Normal,
             launch: launch.then(|| Launch { path: exe.into(), args: vec![] }),
+            tabs: vec![],
         };
         let preset = Preset { name: "p".into(), description: None, windows: vec![rule("a.exe", true), rule("b.exe", false)] };
         let out = apply(&d, &preset, &opts()).unwrap();
@@ -342,5 +394,75 @@ mod tests {
         assert_eq!(resolve_monitor(m, &by_idx).unwrap().device, "DISPLAY2");
         let fallback = MonitorRef { device: Some("GONE".into()), index: Some(9), primary: false };
         assert_eq!(resolve_monitor(m, &fallback).unwrap().device, "DISPLAY1");
+    }
+
+    fn tab(url: &str, title: &str) -> Tab {
+        Tab { url: url.into(), title: title.into() }
+    }
+
+    #[test]
+    fn capture_saves_browser_tabs() {
+        let mut d = two_screens();
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "chrome.exe", "Inbox - Google Chrome", Rect::new(0, 0, 100, 100)),
+            FakeDesktop::window(2, "chrome.exe", "Docs - Google Chrome", Rect::new(1920, 0, 100, 100)),
+            FakeDesktop::window(3, "code.exe", "a", Rect::new(0, 0, 100, 100)),
+        ]);
+        let session = |tabs: Vec<Tab>| BrowserWindow { bounds: None, tabs, active: 0 };
+        d.browser_sessions = vec![
+            ("chrome.exe".into(), session(vec![tab("https://docs", "Docs"), tab("https://x", "X")])),
+            ("chrome.exe".into(), session(vec![tab("https://mail", "Inbox")])),
+        ];
+        let p = capture(&d, "p", &CaptureOptions::default()).unwrap();
+        assert_eq!(p.windows[0].tabs, vec![tab("https://mail", "Inbox")]);
+        assert_eq!(p.windows[1].tabs.len(), 2);
+        assert!(p.windows[2].tabs.is_empty());
+    }
+
+    #[test]
+    fn browser_windows_go_back_to_their_own_rule() {
+        let d = two_screens();
+        // Open in the other order from the preset.
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "chrome.exe", "Docs - Google Chrome", Rect::new(5, 5, 10, 10)),
+            FakeDesktop::window(2, "chrome.exe", "Inbox - Google Chrome", Rect::new(5, 5, 10, 10)),
+        ]);
+        let rule = |device: &str, tabs: Vec<Tab>| WindowRule {
+            app: AppMatch { exe: "chrome.exe".into(), title_contains: None },
+            monitor: MonitorRef { device: Some(device.into()), index: None, primary: false },
+            placement: Placement::FULL,
+            state: WindowState::Normal,
+            launch: None,
+            tabs,
+        };
+        let preset = Preset {
+            name: "p".into(),
+            description: None,
+            windows: vec![rule("DISPLAY1", vec![tab("https://mail", "Inbox")]), rule("DISPLAY2", vec![tab("https://docs", "Docs")])],
+        };
+        apply(&d, &preset, &opts()).unwrap();
+        let ws = d.windows.borrow();
+        assert_eq!(ws[1].rect.x, 0, "Inbox on screen 1");
+        assert_eq!(ws[0].rect.x, 1920, "Docs on screen 2");
+    }
+
+    #[test]
+    fn a_missing_browser_window_opens_with_its_tabs() {
+        let mut d = two_screens();
+        d.launch_creates_window = true;
+        let preset = Preset {
+            name: "p".into(),
+            description: None,
+            windows: vec![WindowRule {
+                app: AppMatch { exe: "msedge.exe".into(), title_contains: None },
+                monitor: MonitorRef::default(),
+                placement: Placement::FULL,
+                state: WindowState::Normal,
+                launch: Some(Launch { path: r"C:\Edge\msedge.exe".into(), args: vec!["--profile-directory=Default".into()] }),
+                tabs: vec![tab("https://a", "A"), tab("https://b", "B")],
+            }],
+        };
+        apply(&d, &preset, &opts()).unwrap();
+        assert_eq!(d.launched.borrow()[0].args, ["--profile-directory=Default", "--new-window", "https://a", "https://b"]);
     }
 }

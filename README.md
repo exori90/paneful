@@ -7,7 +7,11 @@ Apps in a preset that aren't open are started first. For Windows 10 and 11.
 
 ![The Presets page: a card for each preset with a drawing of where its apps go](docs/images/presets.png)
 
-- **Presets:** save the layout you have now, give it a name, and apply it later.
+- **Save current setup:** every open window, its screen and its place, and the tabs of each
+  browser window, under a name you choose. Apply it later.
+- **Browsers:** each Chrome, Edge, Brave, Vivaldi, Opera or Firefox window keeps its own tabs.
+  A window that isn't open any more is opened again with its tabs, and open browser windows
+  go back to their own place, found by the tab they show.
 - **Editor:** pick the screen for each app, snap it to a half, third or quarter, or type an
   exact position. Choose whether it shows maximized, and what to start when it isn't open.
 - **Screens:** your monitors as Windows arranges them, with the windows open on them now.
@@ -26,11 +30,22 @@ Apps in a preset that aren't open are started first. For Windows 10 and 11.
   program, they take the open windows in turn. *Window title has* picks a window by its
   title instead.
 
+## Browser tabs
+
+Paneful reads the tabs from the browser's own session file, the one it uses to restore
+your tabs after a restart: `Sessions\Session_*` in a Chromium profile and
+`sessionstore-backups\recovery.jsonlz4` in a Firefox profile. It only reads them. A
+browser writes that file a few seconds after a change, so a tab opened just before saving
+may be missing. You can add or remove tabs in the editor.
+
+When a preset is applied, browser windows that are open keep their tabs and are only
+moved. Only a window that has to be opened gets the saved tabs.
+
 ## Use
 
 ```
 paneful                      open the window
-paneful capture "Coding"     save the windows open now as a preset
+paneful capture "Coding"     save your current setup as a preset
 paneful apply "Coding"       put them back (--no-launch, --dry-run)
 paneful list                 the saved presets
 paneful monitors             the connected screens

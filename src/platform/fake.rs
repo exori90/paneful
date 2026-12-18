@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use anyhow::{Result, anyhow};
 
 use super::Desktop;
+use crate::browsers::{BrowserWindow, Tab};
 use crate::model::{Launch, Monitor, Rect, Window, WindowState, exe_file_name};
 
 #[derive(Default)]
@@ -14,6 +15,8 @@ pub struct FakeDesktop {
     pub launched: RefCell<Vec<Launch>>,
     /// When true, a launch immediately creates a window for that exe.
     pub launch_creates_window: bool,
+    /// What `browser_windows` answers, by program name.
+    pub browser_sessions: Vec<(String, BrowserWindow)>,
 }
 
 impl FakeDesktop {
@@ -41,6 +44,10 @@ impl Desktop for FakeDesktop {
         w.rect = rect;
         w.state = state;
         Ok(())
+    }
+
+    fn browser_windows(&self, exe: &str) -> Vec<BrowserWindow> {
+        self.browser_sessions.iter().filter(|(e, _)| e.eq_ignore_ascii_case(exe)).map(|(_, w)| w.clone()).collect()
     }
 
     fn launch(&self, launch: &Launch) -> Result<()> {
@@ -71,6 +78,18 @@ impl FakeDesktop {
                 },
             ],
             launch_creates_window: true,
+            browser_sessions: vec![(
+                "firefox.exe".into(),
+                BrowserWindow {
+                    bounds: None,
+                    tabs: vec![
+                        Tab { url: "https://doc.rust-lang.org/std/".into(), title: "Rust docs".into() },
+                        Tab { url: "https://github.com/exori90/paneful".into(), title: "paneful".into() },
+                        Tab { url: "https://docs.rs/egui".into(), title: "egui - Rust".into() },
+                    ],
+                    active: 0,
+                },
+            )],
             ..Default::default()
         };
         d.windows.borrow_mut().extend([

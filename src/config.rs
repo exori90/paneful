@@ -100,6 +100,7 @@ mod tests {
                     placement: Placement { x: 0.0, y: 0.0, width: 0.5, height: 1.0 },
                     state: WindowState::Normal,
                     launch: Some(Launch { path: r"C:\Code\Code.exe".into(), args: vec![] }),
+                    tabs: vec![],
                 }],
             }],
         }

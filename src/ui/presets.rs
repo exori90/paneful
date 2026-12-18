@@ -4,8 +4,9 @@ use eframe::egui::{self, RichText};
 use egui_phosphor::regular as icon;
 
 use super::{App, heading, map, theme};
-use crate::engine::resolve_monitor;
-use crate::model::{AppMatch, Launch, Monitor, MonitorRef, Placement, Preset, Window, WindowRule, WindowState};
+use crate::browsers::{self, Tab};
+use crate::engine::{self, resolve_monitor};
+use crate::model::{Launch, Monitor, MonitorRef, Placement, Preset, Window, WindowRule, WindowState};
 
 #[derive(Default)]
 pub struct State {
@@ -47,10 +48,15 @@ fn summary(preset: &Preset) -> String {
     screens.sort();
     screens.dedup();
     let apps = if apps == 1 { "1 app".to_string() } else { format!("{apps} apps") };
-    match screens.len() {
-        0 => "No apps yet".into(),
+    let text = match screens.len() {
+        0 => return "No apps yet".into(),
         1 => format!("{apps} on 1 screen"),
         n => format!("{apps} on {n} screens"),
+    };
+    match preset.windows.iter().map(|r| r.tabs.len()).sum::<usize>() {
+        0 => text,
+        1 => format!("{text}, 1 browser tab"),
+        t => format!("{text}, {t} browser tabs"),
     }
 }
 
@@ -60,8 +66,8 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     theme::section(
         ui,
         icon::CAMERA,
-        "Save the layout you have now",
-        "Every open window, its screen and its place on it. Remove the ones you don't want afterwards.",
+        "Save your current setup",
+        "Every open window, its screen and its place on it, and the tabs of your browsers. Remove what you don't want afterwards.",
         |ui| {
             ui.horizontal(|ui| {
                 if app.presets.new_name.is_empty() {
@@ -70,7 +76,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(egui::TextEdit::singleline(&mut app.presets.new_name).desired_width(240.0).hint_text("Name"));
                 let name = app.presets.new_name.trim().to_string();
                 let exists = app.cfg.preset(&name).is_some();
-                let label = if exists { format!("{}  Replace {name}", icon::FLOPPY_DISK) } else { format!("{}  Save layout", icon::FLOPPY_DISK) };
+                let label = if exists { format!("{}  Replace {name}", icon::FLOPPY_DISK) } else { format!("{}  Save current setup", icon::FLOPPY_DISK) };
                 if ui.add_enabled(can_capture && !name.is_empty(), theme::primary_button(&label)).clicked()
                     && let Some(p) = app.capture(&name)
                 {
@@ -86,7 +92,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(icon::SQUARES_FOUR).size(40.0).weak());
-            ui.label(RichText::new("No presets yet. Arrange your apps the way you like them, then save the layout above.").weak());
+            ui.label(RichText::new("No presets yet. Arrange your apps the way you like them, then save your current setup above.").weak());
         });
         return;
     }
@@ -166,7 +172,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, index: usize) {
         let can = app.job.is_none() && !preset.windows.is_empty();
         apply = ui.add_enabled(can, theme::primary_button(&format!("{}  Apply", icon::PLAY))).clicked();
         recapture = ui
-            .add_enabled(app.desktop.is_some(), egui::Button::new(format!("{}  Use the layout I have now", icon::CAMERA)))
+            .add_enabled(app.desktop.is_some(), egui::Button::new(format!("{}  Use my current setup", icon::CAMERA)))
             .on_hover_text("Replace the windows in this preset with the ones open now")
             .clicked();
         ui.menu_button(format!("{}  Add an open window", icon::PLUS), |ui| {
@@ -209,8 +215,14 @@ fn editor(app: &mut App, ui: &mut egui::Ui, index: usize) {
         }
     }
     if let Some(w) = add
-        && let Some(rule) = rule_for(&w, &app.monitors)
+        && let Some(mut rule) = engine::rule_for(&w, &app.monitors)
     {
+        if rule.state == WindowState::Minimized {
+            rule.state = WindowState::Normal;
+        }
+        if let Some(d) = &app.desktop {
+            rule.tabs = engine::tabs_by_window(&**d, &app.windows).remove(&w.id).unwrap_or_default();
+        }
         app.cfg.presets[index].windows.push(rule);
     }
 
@@ -225,7 +237,7 @@ fn editor(app: &mut App, ui: &mut egui::Ui, index: usize) {
             ui.label(RichText::new("How it looks on the screens you have now. A screen that isn't connected falls back to the main one.").small().weak());
         });
         if preset.windows.is_empty() {
-            ui.label(RichText::new("No windows in this preset. Add an open window, or use the layout you have now.").weak());
+            ui.label(RichText::new("No windows in this preset. Add an open window, or use your current setup.").weak());
         }
         let mut action = None;
         for (i, rule) in preset.windows.iter_mut().enumerate() {
@@ -247,18 +259,6 @@ fn editor(app: &mut App, ui: &mut egui::Ui, index: usize) {
         }
     });
     app.presets.hovered_rule = hovered_now;
-}
-
-/// A rule that puts `w` back where it is now.
-fn rule_for(w: &Window, monitors: &[Monitor]) -> Option<WindowRule> {
-    let (index, m) = monitors.iter().enumerate().find(|(_, m)| m.bounds.contains(w.rect.center())).or_else(|| monitors.iter().enumerate().next())?;
-    Some(WindowRule {
-        app: AppMatch { exe: w.exe_name().to_string(), title_contains: None },
-        monitor: MonitorRef { device: Some(m.device.clone()), index: Some(index), primary: false },
-        placement: Placement::from_rect(w.rect, m.work_area),
-        state: if w.state == WindowState::Minimized { WindowState::Normal } else { w.state },
-        launch: Some(Launch { path: w.exe_path.clone(), args: Vec::new() }),
-    })
 }
 
 fn screen_name(monitors: &[Monitor], r: &MonitorRef) -> String {
@@ -393,6 +393,12 @@ fn rule_card(ui: &mut egui::Ui, rule: &mut WindowRule, monitors: &[Monitor], i: 
                 }
             });
             ui.end_row();
+
+            if browsers::browser(&rule.app.exe).is_some() {
+                ui.label("Tabs");
+                ui.vertical(|ui| tabs_editor(ui, &mut rule.tabs, i));
+                ui.end_row();
+            }
         });
     });
     action
@@ -410,4 +416,38 @@ fn percent(ui: &mut egui::Ui, name: &str, v: &mut f64) {
     if ui.add(egui::DragValue::new(&mut p).range(-50.0..=150.0).speed(0.5).max_decimals(1).suffix(" %")).changed() {
         *v = p / 100.0;
     }
+}
+
+/// The tabs a browser window opens with when it has to be started.
+fn tabs_editor(ui: &mut egui::Ui, tabs: &mut Vec<Tab>, i: usize) {
+    let help = if tabs.is_empty() {
+        "No tabs saved. Started, it opens a window the way the browser usually does."
+    } else {
+        "Opened in a new window when no window of this browser is left to move. A window already open keeps its own tabs."
+    };
+    ui.label(RichText::new(help).small().weak());
+    let mut remove = None;
+    for (n, t) in tabs.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui.small_button(icon::X).on_hover_text("Don't open this tab").clicked() {
+                remove = Some(n);
+            }
+            let name = if t.title.is_empty() { t.url.as_str() } else { t.title.as_str() };
+            ui.add(egui::Label::new(name).truncate()).on_hover_text(&t.url);
+        });
+    }
+    if let Some(n) = remove {
+        tabs.remove(n);
+    }
+    let id = ui.scope_id().with(("new-tab", i));
+    let mut url: String = ui.data_mut(|d| d.get_temp(id).unwrap_or_default());
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut url).desired_width(320.0).hint_text("https://..."));
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (ui.button(format!("{}  Add tab", icon::PLUS)).clicked() || enter) && !url.trim().is_empty() {
+            tabs.push(Tab { url: url.trim().to_string(), title: String::new() });
+            url.clear();
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, url));
 }

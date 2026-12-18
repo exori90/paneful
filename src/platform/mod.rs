@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 
+use crate::browsers::BrowserWindow;
 use crate::model::{Launch, Monitor, Rect, Window, WindowState};
 
 #[cfg(windows)]
@@ -22,6 +23,11 @@ pub trait Desktop {
     fn place(&self, window_id: u64, rect: Rect, state: WindowState) -> Result<()>;
     /// Start an app.
     fn launch(&self, launch: &Launch) -> Result<()>;
+    /// The windows a browser says it has open, with their tabs. Empty when it isn't a
+    /// browser paneful knows or its session can't be read.
+    fn browser_windows(&self, exe: &str) -> Vec<BrowserWindow> {
+        crate::browsers::browser(exe).map(crate::browsers::read).unwrap_or_default()
+    }
 }
 
 /// The backend for the OS this binary was built for.

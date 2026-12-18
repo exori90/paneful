@@ -41,7 +41,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Save where the open windows are now as a preset (replaces one with that name).
+    /// Save your current setup as a preset: open windows, where they are, and browser tabs.
     Capture {
         name: String,
         /// Only these programs, e.g. `--only chrome.exe --only Code.exe`.
@@ -103,9 +103,10 @@ fn run(cmd: Cmd, path: PathBuf) -> Result<()> {
             let desktop = platform::native()?;
             let preset = engine::capture(&*desktop, &name, &CaptureOptions { only, exclude, include_minimized: false })?;
             let n = preset.windows.len();
+            let tabs: usize = preset.windows.iter().map(|w| w.tabs.len()).sum();
             cfg.upsert(preset);
             config::save(&path, &cfg)?;
-            println!("Saved {n} window(s) as {name}.");
+            println!("Saved {n} window(s) and {tabs} browser tab(s) as {name}.");
         }
         Cmd::Apply { name, no_launch, dry_run } => {
             let preset = cfg.preset(&name).ok_or_else(|| anyhow::anyhow!("no preset called {name:?}"))?.clone();
