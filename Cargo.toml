@@ -1,9 +1,12 @@
 [package]
 name = "paneful"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Save your app windows across all your monitors as presets, and put them back in one click"
 readme = "README.md"
+
+[workspace]
+members = ["tabs-host"]
 
 [dependencies]
 anyhow = "1"

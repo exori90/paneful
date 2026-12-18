@@ -1,0 +1,10 @@
+[package]
+name = "paneful-tabs"
+version = "0.2.0"
+edition = "2024"
+description = "Helper that the Paneful browser extension talks to: it saves the open tabs for Paneful"
+publish = false
+
+[dependencies]
+serde_json = "1"
+dirs = "7"

@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "paneful"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2207,6 +2207,14 @@ dependencies = [
  "tray-icon",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "paneful-tabs"
+version = "0.2.0"
+dependencies = [
+ "dirs",
+ "serde_json",
 ]
 
 [[package]]

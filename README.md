@@ -70,6 +70,15 @@ only when it is signed and installed there. Paneful itself still runs as you. Le
 with Windows, for hotkeys and a preset at startup; you can change that in its settings
 later. Uninstall it in Windows' Settings; your presets stay.
 
+### Browser tabs
+
+Chrome, Edge and Brave lock their list of open tabs while they run. To let Paneful save
+the tabs of each window, load the Paneful extension once: open `chrome://extensions`
+(`edge://extensions` in Edge), turn on *Developer mode*, choose *Load unpacked* and pick
+`C:\Program Files\Paneful\chrome-extension`. It hands the open windows and tabs to a small
+helper, `paneful-tabs.exe`, which keeps them in `%LOCALAPPDATA%\paneful\tabs`. Nothing
+leaves your PC. Firefox needs no extension.
+
 ## Build
 
 ```

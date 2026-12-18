@@ -482,6 +482,23 @@ impl App {
                 ui.label(RichText::new("Needs Paneful to run in the background.").small().weak());
             }
         });
+        theme::section(ui, icon::GLOBE, "Browser tabs", "Chrome, Edge and Brave hide their tabs while they run. The Paneful extension tells Paneful.", |ui| {
+            let on: Vec<&str> = ["chrome.exe", "msedge.exe", "brave.exe"].into_iter().filter(|e| crate::browsers::extension_active(e)).collect();
+            if on.is_empty() {
+                ui.label("Not set up yet. In the browser, open chrome://extensions (edge://extensions in Edge), turn on Developer mode, choose Load unpacked and pick the folder below.");
+            } else {
+                ui.label(format!("Working in {}.", on.join(", ")));
+            }
+            let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("chrome-extension")));
+            if let Some(dir) = dir.filter(|d| d.is_dir()) {
+                ui.label(RichText::new(dir.display().to_string()).monospace().small());
+                if ui.button(format!("{}  Show it", icon::FOLDER_OPEN)).clicked() {
+                    self.error = platform::open(&dir).err().map(|e| e.to_string());
+                }
+            } else {
+                ui.label(RichText::new("The extension comes with the installed Paneful.").small().weak());
+            }
+        });
         theme::section(ui, icon::TERMINAL_WINDOW, "Shortcuts", "Put a preset behind a desktop shortcut, a hotkey tool or a script.", |ui| {
             let name = self.cfg.presets.first().map_or("Coding", |p| p.name.as_str());
             ui.label(RichText::new(format!("paneful apply \"{name}\"")).monospace());

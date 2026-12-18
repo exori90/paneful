@@ -78,8 +78,13 @@ pub fn launch_args(exe: &str, tabs: &[Tab]) -> Vec<String> {
     std::iter::once(flag.to_string()).chain(tabs.iter().map(|t| t.url.clone())).collect()
 }
 
-/// Every open window of a browser, from all its profiles. Missing files give no windows.
+/// Every open window of a browser. What the Paneful extension last reported comes
+/// first; otherwise the browser's own session files, from all its profiles. Missing
+/// files give no windows.
 pub fn read(b: Browser) -> Vec<BrowserWindow> {
+    if let Some(windows) = from_extension(b) {
+        return windows;
+    }
     let base = match b.family {
         Family::Chromium => dirs::data_local_dir(),
         Family::Firefox => dirs::config_dir(),
@@ -96,6 +101,68 @@ pub fn read(b: Browser) -> Vec<BrowserWindow> {
         }
     }
     out
+}
+
+/// The extension reports at least once a minute while the browser runs, so an older
+/// file is from a browser that has since closed.
+const EXTENSION_FRESH: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Where the extension's helper (tabs-host) saves the tabs of `exe`.
+pub fn extension_file(exe: &str) -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("paneful").join("tabs").join(format!("{}.json", exe.to_ascii_lowercase())))
+}
+
+fn from_extension(b: Browser) -> Option<Vec<BrowserWindow>> {
+    if b.family != Family::Chromium {
+        return None;
+    }
+    let path = extension_file(b.exe)?;
+    let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    if age > EXTENSION_FRESH {
+        return None;
+    }
+    parse_extension(&std::fs::read(path).ok()?).ok()
+}
+
+/// Whether the Paneful extension has reported recently for this browser.
+pub fn extension_active(exe: &str) -> bool {
+    browser(exe).and_then(from_extension).is_some()
+}
+
+#[derive(Deserialize)]
+struct ExtReport {
+    windows: Vec<ExtWindow>,
+}
+
+#[derive(Deserialize)]
+struct ExtWindow {
+    #[serde(default)]
+    tabs: Vec<ExtTab>,
+}
+
+#[derive(Deserialize)]
+struct ExtTab {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    active: bool,
+}
+
+/// The extension's report. Its window bounds are in the browser's scaled units, not
+/// screen pixels, so they are left out: windows pair by the title of the tab in front.
+pub fn parse_extension(bytes: &[u8]) -> Result<Vec<BrowserWindow>> {
+    let report: ExtReport = serde_json::from_slice(bytes)?;
+    Ok(report
+        .windows
+        .into_iter()
+        .map(|w| {
+            let active = w.tabs.iter().position(|t| t.active).unwrap_or(0);
+            let tabs = w.tabs.into_iter().map(|t| Tab { url: t.url, title: t.title }).collect();
+            BrowserWindow { bounds: None, active, tabs }
+        })
+        .collect())
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -501,5 +568,18 @@ mod tests {
         assert_eq!(launch_args("firefox.exe", &tabs)[0], "-new-window");
         assert!(launch_args("notepad.exe", &tabs).is_empty());
         assert!(launch_args("chrome.exe", &[]).is_empty());
+    }
+
+    #[test]
+    fn reads_the_extension_report() {
+        let json = br#"{"browser":"chrome.exe","windows":[
+            {"left":0,"top":0,"width":800,"height":600,"state":"normal","tabs":[
+                {"url":"https://a","title":"A","active":false},{"url":"https://b","title":"B","active":true}]},
+            {"tabs":[]}]}"#;
+        let w = parse_extension(json).unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].tabs.len(), 2);
+        assert_eq!(w[0].active_title(), "B");
+        assert!(w[1].tabs.is_empty());
     }
 }

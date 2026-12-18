@@ -14,13 +14,13 @@ if (-not $iscc) { throw 'Inno Setup 6 is missing: winget install JRSoftware.Inno
 $target = "$root\target\publish"
 $env:PANEFUL_UIACCESS = '1'
 try {
-    cargo build --release --locked --manifest-path "$root\Cargo.toml" --target-dir $target
+    cargo build --release --locked --manifest-path "$root\Cargo.toml" --target-dir $target --workspace
     if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 } finally {
     Remove-Item Env:PANEFUL_UIACCESS
 }
 $bin = "$target\release"
-& "$PSScriptRoot\Sign.ps1" "$bin\paneful.exe"
+& "$PSScriptRoot\Sign.ps1" "$bin\paneful.exe" "$bin\paneful-tabs.exe"
 
 # $q is a quote and $f the quoted file, in Inno Setup's own notation.
 $shell = (Get-Process -Id $PID).Path

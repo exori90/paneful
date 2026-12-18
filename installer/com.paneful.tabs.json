@@ -1,0 +1,7 @@
+{
+  "name": "com.paneful.tabs",
+  "description": "Paneful: saves the open tabs for the Paneful app",
+  "path": "paneful-tabs.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://kbiagaackipehhfoohlkjgfknilgkbgj/"]
+}

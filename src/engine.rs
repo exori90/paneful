@@ -68,7 +68,7 @@ pub fn missing_tabs_note(p: &Preset) -> Option<String> {
     exes.dedup();
     (!exes.is_empty()).then(|| {
         format!(
-            "The tabs of {} couldn't be read while it's open, so those windows were saved without tabs. They still go back to their own spots.",
+            "The tabs of {} couldn't be read while it's open, so those windows were saved without tabs. Add the Paneful extension to read them (see Settings, Browser tabs).",
             exes.join(", ")
         )
     })

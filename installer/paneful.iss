@@ -8,6 +8,7 @@
 #define Name "Paneful"
 #define Exe "paneful.exe"
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#define Host "com.paneful.tabs"
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{BC5BB442-0A5C-40FE-8479-126D46F27830}_is1"
 
 [Setup]
@@ -47,6 +48,10 @@ Name: background; Description: "Run in the background and start with Windows (fo
 
 [Files]
 Source: "{#Bin}\{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+; The browser extension, which the user loads once, and the helper it talks to.
+Source: "{#Bin}\paneful-tabs.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Host}.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\extension\*"; DestDir: "{app}\chrome-extension"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{autoprograms}\{#Name}"; Filename: "{app}\{#Exe}"
@@ -54,6 +59,11 @@ Name: "{autoprograms}\{#Name}"; Filename: "{app}\{#Exe}"
 [Registry]
 ; The app writes this value itself; removed with the app.
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "{#Name}"; Flags: uninsdeletevalue dontcreatekey
+
+; Where each browser finds the extension's helper.
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\{#Host}"; ValueType: string; ValueData: "{app}\{#Host}.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\{#Host}"; ValueType: string; ValueData: "{app}\{#Host}.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{#Host}"; ValueType: string; ValueData: "{app}\{#Host}.json"; Flags: uninsdeletekey
 
 [Run]
 ; As the user, not as the administrator who installs. shellexec: a uiAccess exe
