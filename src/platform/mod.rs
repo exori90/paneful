@@ -9,7 +9,7 @@ use crate::model::{Launch, Monitor, Rect, Window, WindowState};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{attach_console, background_running, claim_background, open, set_start_with_windows, start_background};
+pub use windows::{attach_console, background_running, claim_background, open, set_start_with_windows, start_background, start_self};
 
 /// In-memory desktop, for tests and for `--demo`.
 pub mod fake;

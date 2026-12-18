@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -95,17 +95,65 @@ fn title(hwnd: HWND) -> String {
 
 fn exe_path(pid: u32) -> Option<String> {
     // SAFETY: the handle is closed before returning; buffer and length match.
-    unsafe {
+    let direct = unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return None;
+            None
+        } else {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
         }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-        CloseHandle(h);
-        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    };
+    // Some programs (games that run as administrator, for one) refuse to be opened at all.
+    // The system still tells anyone their image path by process id.
+    direct.or_else(|| image_path_by_pid(pid).map(|p| dos_path(&p)))
+}
+
+/// The process's image path as `\Device\HarddiskVolumeN\...`, without opening it.
+fn image_path_by_pid(pid: u32) -> Option<String> {
+    use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+    use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+    const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
+    #[repr(C)]
+    struct ProcessIdInformation {
+        process_id: HANDLE,
+        image_name: UNICODE_STRING,
     }
+    let mut buf = vec![0u16; 32768];
+    let mut info = ProcessIdInformation {
+        process_id: pid as usize as HANDLE,
+        image_name: UNICODE_STRING { Length: 0, MaximumLength: (buf.len() * 2) as u16 - 2, Buffer: buf.as_mut_ptr() },
+    };
+    // SAFETY: `info` points at a buffer of MaximumLength bytes that outlives the call.
+    let status = unsafe {
+        NtQuerySystemInformation(SYSTEM_PROCESS_ID_INFORMATION, (&raw mut info).cast(), size_of::<ProcessIdInformation>() as u32, std::ptr::null_mut())
+    };
+    if status < 0 || info.image_name.Length == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..info.image_name.Length as usize / 2]))
+}
+
+/// Turn `\Device\HarddiskVolume7\Games\x.exe` into `D:\Games\x.exe`.
+fn dos_path(nt: &str) -> String {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    for letter in b'A'..=b'Z' {
+        let drive = format!("{}:", letter as char);
+        let mut target = [0u16; 512];
+        // SAFETY: the name is NUL-terminated and the buffer length is passed.
+        let n = unsafe { QueryDosDeviceW(wide(&drive).as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if n == 0 {
+            continue;
+        }
+        let device = wide_to_string(&target);
+        if let Some(rest) = nt.strip_prefix(device.as_str()).filter(|r| r.starts_with('\\')) {
+            return format!("{drive}{rest}");
+        }
+    }
+    nt.to_string()
 }
 
 fn cloaked(hwnd: HWND) -> bool {
@@ -261,14 +309,45 @@ impl Desktop for WindowsDesktop {
 
     fn launch(&self, launch: &Launch) -> Result<()> {
         let path = Path::new(&launch.path);
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         let mut cmd = Command::new(path);
         cmd.args(&launch.args);
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(dir) = dir {
             cmd.current_dir(dir);
         }
-        cmd.spawn().map_err(|e| anyhow::anyhow!("could not start {}: {e}", launch.path))?;
-        Ok(())
+        match cmd.spawn() {
+            Ok(_) => Ok(()),
+            // Set to run as administrator, or asks for uiAccess: let the shell start it.
+            Err(e) if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) => shell_start(&launch.path, &launch.args, dir),
+            Err(e) => bail!("could not start {}: {e}", launch.path),
+        }
     }
+}
+
+const ERROR_ELEVATION_REQUIRED: i32 = 740;
+
+fn shell_start(path: &str, args: &[String], dir: Option<&Path>) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    let quote = |a: &String| if a.is_empty() || a.contains([' ', '\t', '"']) { format!("\"{}\"", a.replace('"', "\\\"")) } else { a.clone() };
+    let params = wide(&args.iter().map(quote).collect::<Vec<_>>().join(" "));
+    let file = wide(path);
+    let verb = wide("open");
+    let dir = dir.map(|d| wide(&d.to_string_lossy()));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: every string is NUL-terminated and outlives the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        bail!("could not start {path} as administrator: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Open a file or folder with its default program.
@@ -337,8 +416,20 @@ pub fn background_running() -> bool {
 
 /// Start `paneful --background` now.
 pub fn start_background() -> Result<()> {
-    Command::new(std::env::current_exe()?).arg("--background").spawn()?;
-    Ok(())
+    start_self(&["--background"])
+}
+
+/// Start another copy of this exe with `args`.
+pub fn start_self(args: &[&str]) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    match Command::new(&exe).args(args).spawn() {
+        Ok(_) => Ok(()),
+        // The installed exe asks for uiAccess, and only the shell can start that.
+        Err(e) if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) => {
+            shell_start(&exe.to_string_lossy(), &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), exe.parent())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Start the background app when this user signs in, or stop doing so.

@@ -63,9 +63,10 @@ Presets are kept in `%APPDATA%\paneful\presets.toml`, a plain text file you can 
 
 ## Install
 
-Run `paneful-setup-<version>.exe`. It installs for you alone, in
-`%LOCALAPPDATA%\Programs\Paneful`, without asking for administrator rights, and adds
-Paneful to the Start menu. Leave the box ticked to run it in the background and start it
+Run `paneful-setup-<version>.exe`. It installs in `Program Files\Paneful` and adds
+Paneful to the Start menu. It asks for administrator rights once, because Windows lets a
+program move the windows of apps that run as administrator (Task Manager, some games)
+only when it is signed and installed there. Paneful itself still runs as you. Leave the box ticked to run it in the background and start it
 with Windows, for hotkeys and a preset at startup; you can change that in its settings
 later. Uninstall it in Windows' Settings; your presets stay.
 
@@ -73,7 +74,8 @@ later. Uninstall it in Windows' Settings; your presets stay.
 
 ```
 cargo build --release
-tools\Publish.ps1             the installer, in target\dist (needs Inno Setup 6)
+tools\Publish.ps1             the signed installer, in target\dist (needs the Windows SDK,
+                              Inno Setup 6 and SimplySign Desktop connected)
 ```
 
 `target\release\paneful.exe` is the whole app. Keep it where it is once you turn on

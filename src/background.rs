@@ -165,6 +165,7 @@ impl App {
             return;
         }
         let opts = ApplyOptions {
+            remember: Some(config::remember_path(&self.path)),
             launch: self.cfg.settings.launch_missing,
             launch_timeout: Duration::from_secs(self.cfg.settings.launch_timeout_secs),
             ..Default::default()
@@ -180,7 +181,5 @@ impl App {
 }
 
 fn open_window() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
+    let _ = platform::start_self(&[]);
 }
