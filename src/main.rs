@@ -3,7 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -127,14 +127,18 @@ fn run(cmd: Cmd, path: PathBuf) -> Result<()> {
             let preset = engine::capture(&*desktop, &name, &CaptureOptions { only, exclude, include_minimized: false })?;
             let n = preset.windows.len();
             let tabs: usize = preset.windows.iter().map(|w| w.tabs.len()).sum();
+            let note = engine::missing_tabs_note(&preset);
             cfg.upsert(preset);
             config::save(&path, &cfg)?;
             println!("Saved {n} window(s) and {tabs} browser tab(s) as {name}.");
+            if let Some(note) = note {
+                println!("{note}");
+            }
         }
         Cmd::Apply { name, no_launch, dry_run } => {
             let preset = cfg.preset(&name).ok_or_else(|| anyhow::anyhow!("no preset called {name:?}"))?.clone();
             let desktop = platform::native()?;
-            let outcomes = engine::apply(&*desktop, &preset, &apply_options(&cfg, no_launch, dry_run))?;
+            let outcomes = engine::apply(&*desktop, &preset, &apply_options(&cfg, &path, no_launch, dry_run))?;
             for o in &outcomes {
                 println!("{o}");
             }
@@ -171,8 +175,9 @@ fn background(_: PathBuf, _: bool) -> Result<()> {
     bail!("running in the background only works on Windows so far")
 }
 
-fn apply_options(cfg: &Config, no_launch: bool, dry_run: bool) -> ApplyOptions {
+fn apply_options(cfg: &Config, path: &Path, no_launch: bool, dry_run: bool) -> ApplyOptions {
     ApplyOptions {
+        remember: Some(config::remember_path(path)),
         launch: cfg.settings.launch_missing && !no_launch,
         launch_timeout: Duration::from_secs(cfg.settings.launch_timeout_secs),
         dry_run,

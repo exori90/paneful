@@ -63,6 +63,8 @@ pub struct App {
     /// The file couldn't be read: nothing is saved until the user agrees to start over.
     load_error: Option<String>,
     error: Option<String>,
+    /// Something worth knowing after saving a setup.
+    notice: Option<String>,
     changed_at: Option<f64>,
     had_focus: bool,
     page: Page,
@@ -102,6 +104,7 @@ impl App {
             cfg,
             load_error,
             error: None,
+            notice: None,
             changed_at: None,
             had_focus: false,
             page: Page::Presets,
@@ -191,7 +194,10 @@ impl App {
     fn capture(&mut self, name: &str) -> Option<Preset> {
         let d = self.desktop.as_ref()?;
         match engine::capture(&**d, name, &CaptureOptions::default()) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                self.notice = engine::missing_tabs_note(&p);
+                Some(p)
+            }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 None
@@ -204,6 +210,7 @@ impl App {
             return;
         }
         let opts = ApplyOptions {
+            remember: (!self.demo).then(|| config::remember_path(&self.path)),
             launch: self.cfg.settings.launch_missing,
             launch_timeout: Duration::from_secs(self.cfg.settings.launch_timeout_secs),
             ..Default::default()
@@ -333,6 +340,18 @@ impl App {
         if let Some(e) = &self.desktop_error {
             banner(ui, |ui| {
                 ui.label(format!("{e}. You can still look at and edit presets."));
+            });
+        }
+        if let Some(n) = self.notice.clone() {
+            banner(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(n);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(icon::X).on_hover_text("Close").clicked() {
+                            self.notice = None;
+                        }
+                    });
+                });
             });
         }
         if self.demo {

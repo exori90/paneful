@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -56,6 +57,20 @@ pub fn rule_for(w: &Window, monitors: &[Monitor]) -> Option<WindowRule> {
         state: w.state,
         launch: Some(Launch { path: w.exe_path.clone(), args: Vec::new() }),
         tabs: Vec::new(),
+    })
+}
+
+/// A sentence about browser windows saved without their tabs, if there are any. Chrome
+/// and other Chromium browsers lock their session file while they run.
+pub fn missing_tabs_note(p: &Preset) -> Option<String> {
+    let mut exes: Vec<&str> = p.windows.iter().filter(|r| r.tabs.is_empty() && browsers::browser(&r.app.exe).is_some()).map(|r| r.app.exe.as_str()).collect();
+    exes.sort();
+    exes.dedup();
+    (!exes.is_empty()).then(|| {
+        format!(
+            "The tabs of {} couldn't be read while it's open, so those windows were saved without tabs. They still go back to their own spots.",
+            exes.join(", ")
+        )
     })
 }
 
@@ -120,11 +135,14 @@ pub struct ApplyOptions {
     pub poll_interval: Duration,
     /// Only report what would happen.
     pub dry_run: bool,
+    /// A file that remembers which window each rule got last time, so the same window
+    /// goes back to the same rule while it stays open.
+    pub remember: Option<PathBuf>,
 }
 
 impl Default for ApplyOptions {
     fn default() -> Self {
-        Self { launch: true, launch_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(250), dry_run: false }
+        Self { launch: true, launch_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(250), dry_run: false, remember: None }
     }
 }
 
@@ -163,7 +181,10 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     let mut pending: Vec<usize> = Vec::new();
 
     let windows = desktop.windows()?;
-    let matched = match_windows(desktop, &monitors, preset, &windows, &mut used);
+    let mut remembered = opts.remember.as_deref().map(load_remembered).unwrap_or_default();
+    let known = remembered.get(&preset.name).cloned().unwrap_or_default();
+    let matched = match_windows(desktop, &monitors, preset, &windows, &known, &mut used);
+    let mut ids: Vec<Option<u64>> = matched.iter().map(|w| w.map(|w| w.id)).collect();
 
     for (i, rule) in preset.windows.iter().enumerate() {
         let exe = rule.app.exe.clone();
@@ -203,6 +224,7 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
             let rule = &preset.windows[i];
             match take(&windows, &mut used, |w| rule.app.matches(w)) {
                 Some(w) => {
+                    ids[i] = Some(w.id);
                     let monitor = resolve_monitor(&monitors, &rule.monitor).expect("resolved above");
                     outcomes[i] = Some(place(desktop, w.id, rule, monitor, true));
                     false
@@ -219,15 +241,28 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
         outcomes[i] = Some(Outcome::TimedOut { exe: preset.windows[i].app.exe.clone() });
     }
 
+    if let Some(path) = opts.remember.as_deref().filter(|_| !opts.dry_run) {
+        remembered.insert(preset.name.clone(), ids);
+        // Only a hint for next time: losing it is harmless.
+        let _ = save_remembered(path, &remembered);
+    }
     Ok(outcomes.into_iter().map(|o| o.expect("every rule has an outcome")).collect())
 }
 
 /// Pair each rule with an open window. Rules that name a title go first. Within that, a
-/// pair scores by how many of the rule's saved tabs the window has open now (browsers),
+/// pair scores by being the window the rule got last time, then by how many of the rule's saved tabs the window has open now (browsers),
 /// then by its saved title, then by how close the window already is to the rule's spot.
 /// The window list comes in z-order, which changes every time a window is moved, so
 /// going by that order alone makes windows of one app swap places on each apply.
-fn match_windows<'a>(desktop: &dyn Desktop, monitors: &[Monitor], preset: &Preset, windows: &'a [Window], used: &mut HashSet<u64>) -> Vec<Option<&'a Window>> {
+fn match_windows<'a>(
+    desktop: &dyn Desktop,
+    monitors: &[Monitor],
+    preset: &Preset,
+    windows: &'a [Window],
+    known: &[Option<u64>],
+    used: &mut HashSet<u64>,
+) -> Vec<Option<&'a Window>> {
+    // Chrome locks its current session file while it runs, so this often finds nothing.
     let wants_tabs = preset.windows.iter().any(|r| !r.tabs.is_empty());
     let open_tabs = if wants_tabs { tabs_by_window(desktop, windows) } else { HashMap::new() };
     let mut matched: Vec<Option<&Window>> = vec![None; preset.windows.len()];
@@ -243,6 +278,9 @@ fn match_windows<'a>(desktop: &dyn Desktop, monitors: &[Monitor], preset: &Prese
                     continue;
                 }
                 let mut score = 0i64;
+                if known.get(i).copied().flatten() == Some(w.id) {
+                    score += 1000;
+                }
                 if let Some(now) = open_tabs.get(&w.id) {
                     score += 10 * rule.tabs.iter().filter(|t| !t.url.is_empty() && now.iter().any(|n| same_url(&n.url, &t.url))).count() as i64;
                 }
@@ -265,6 +303,20 @@ fn match_windows<'a>(desktop: &dyn Desktop, monitors: &[Monitor], preset: &Prese
         }
     }
     matched
+}
+
+type Remembered = HashMap<String, Vec<Option<u64>>>;
+
+fn load_remembered(path: &Path) -> Remembered {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_remembered(path: &Path, r: &Remembered) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string(r)?)?;
+    Ok(())
 }
 
 fn same_url(a: &str, b: &str) -> bool {
@@ -558,5 +610,27 @@ mod tests {
             assert_eq!(ws[0].rect.x, 1920, "A stays on screen 2");
             assert_eq!(ws[1].rect.x, 0, "B stays on screen 1");
         }
+    }
+
+    #[test]
+    fn a_window_goes_back_to_the_rule_it_had_last_time() {
+        let d = two_screens();
+        d.windows.borrow_mut().extend([
+            FakeDesktop::window(1, "chrome.exe", "A - Google Chrome", Rect::new(0, 0, 100, 100)),
+            FakeDesktop::window(2, "chrome.exe", "B - Google Chrome", Rect::new(1920, 0, 100, 100)),
+        ]);
+        let preset =
+            Preset { name: "p".into(), description: None, hotkey: None, windows: vec![chrome_rule("DISPLAY1", vec![]), chrome_rule("DISPLAY2", vec![])] };
+        let file = std::env::temp_dir().join(format!("paneful-remember-{}.json", std::process::id()));
+        let opts = ApplyOptions { remember: Some(file.clone()), ..opts() };
+        apply(&d, &preset, &opts).unwrap();
+        // Swap them by hand; the next apply puts each back where it was.
+        d.windows.borrow_mut()[0].rect = Rect::new(1920, 0, 100, 100);
+        d.windows.borrow_mut()[1].rect = Rect::new(0, 0, 100, 100);
+        apply(&d, &preset, &opts).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let ws = d.windows.borrow();
+        assert_eq!(ws[0].rect.x, 0, "A back on screen 1");
+        assert_eq!(ws[1].rect.x, 1920, "B back on screen 2");
     }
 }

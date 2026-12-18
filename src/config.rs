@@ -71,6 +71,11 @@ pub fn default_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("paneful").join("presets.toml")
 }
 
+/// Where paneful remembers which window each rule got last time, beside the presets.
+pub fn remember_path(presets: &Path) -> PathBuf {
+    presets.with_file_name("windows.json")
+}
+
 /// Read the file. A missing file is an empty config.
 pub fn load(path: &Path) -> Result<Config> {
     match std::fs::read_to_string(path) {
