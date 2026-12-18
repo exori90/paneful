@@ -138,11 +138,13 @@ pub struct ApplyOptions {
     /// A file that remembers which window each rule got last time, so the same window
     /// goes back to the same rule while it stays open.
     pub remember: Option<PathBuf>,
+    /// Snap halves and quarters the way Windows does.
+    pub snap: bool,
 }
 
 impl Default for ApplyOptions {
     fn default() -> Self {
-        Self { launch: true, launch_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(250), dry_run: false, remember: None }
+        Self { launch: true, launch_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(250), dry_run: false, remember: None, snap: false }
     }
 }
 
@@ -180,6 +182,8 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
     let mut outcomes: Vec<Option<Outcome>> = vec![None; preset.windows.len()];
     let mut pending: Vec<usize> = Vec::new();
 
+    // Snapping brings each window to the front; give the focus back afterwards.
+    let front = if opts.snap && !opts.dry_run { desktop.foreground() } else { None };
     let windows = desktop.windows()?;
     let mut remembered = opts.remember.as_deref().map(load_remembered).unwrap_or_default();
     let known = remembered.get(&preset.name).cloned().unwrap_or_default();
@@ -196,7 +200,7 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
             outcomes[i] = Some(if opts.dry_run {
                 Outcome::WouldPlace { exe, monitor: monitor.device.clone(), launch: false }
             } else {
-                place(desktop, w.id, rule, monitor, false)
+                place(desktop, w.id, rule, monitor, false, opts.snap)
             });
             continue;
         }
@@ -226,7 +230,7 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
                 Some(w) => {
                     ids[i] = Some(w.id);
                     let monitor = resolve_monitor(&monitors, &rule.monitor).expect("resolved above");
-                    outcomes[i] = Some(place(desktop, w.id, rule, monitor, true));
+                    outcomes[i] = Some(place(desktop, w.id, rule, monitor, true, opts.snap));
                     false
                 }
                 None => true,
@@ -241,6 +245,9 @@ pub fn apply(desktop: &dyn Desktop, preset: &Preset, opts: &ApplyOptions) -> Res
         outcomes[i] = Some(Outcome::TimedOut { exe: preset.windows[i].app.exe.clone() });
     }
 
+    if let Some(id) = front {
+        desktop.focus(id);
+    }
     if let Some(path) = opts.remember.as_deref().filter(|_| !opts.dry_run) {
         remembered.insert(preset.name.clone(), ids);
         // Only a hint for next time: losing it is harmless.
@@ -330,10 +337,10 @@ fn take<'a>(windows: &'a [Window], used: &mut HashSet<u64>, fits: impl Fn(&Windo
     Some(w)
 }
 
-fn place(desktop: &dyn Desktop, id: u64, rule: &WindowRule, monitor: &Monitor, launched: bool) -> Outcome {
+fn place(desktop: &dyn Desktop, id: u64, rule: &WindowRule, monitor: &Monitor, launched: bool, snap: bool) -> Outcome {
     let exe = rule.app.exe.clone();
     let rect = rule.placement.to_rect(monitor.work_area);
-    match desktop.place(id, rect, rule.state) {
+    match desktop.place(id, rect, rule.state, snap) {
         Ok(()) => Outcome::Placed { exe, monitor: monitor.device.clone(), launched },
         Err(e) => Outcome::Failed { exe, error: e.to_string() },
     }

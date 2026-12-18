@@ -213,6 +213,7 @@ impl App {
             remember: (!self.demo).then(|| config::remember_path(&self.path)),
             launch: self.cfg.settings.launch_missing,
             launch_timeout: Duration::from_secs(self.cfg.settings.launch_timeout_secs),
+            snap: self.cfg.settings.snap,
             ..Default::default()
         };
         let name = preset.name.clone();
@@ -433,6 +434,16 @@ impl App {
                 });
             });
         });
+        theme::section(
+            ui,
+            icon::MAGNET,
+            "Snapping",
+            "Like dragging a window to the edge of the screen: snapped windows resize together, and get their size back when you drag them out.",
+            |ui| {
+                ui.checkbox(&mut self.cfg.settings.snap, "Snap windows that fill a half or a quarter of a screen");
+                ui.label(RichText::new("Windows only snaps halves and quarters. Other spots are placed exactly, without snapping.").small().weak());
+            },
+        );
         let mut on = self.cfg.settings.run_in_background;
         theme::section(
             ui,

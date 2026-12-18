@@ -20,7 +20,14 @@ pub trait Desktop {
     /// Visible, user-facing top-level windows.
     fn windows(&self) -> Result<Vec<Window>>;
     /// Move a window to `rect` (its normal rectangle) and then show it in `state`.
-    fn place(&self, window_id: u64, rect: Rect, state: WindowState) -> Result<()>;
+    /// With `snap`, a window that fills a half or a quarter of its screen is snapped
+    /// there the way Windows' own snapping does it, where the OS supports that.
+    fn place(&self, window_id: u64, rect: Rect, state: WindowState, snap: bool) -> Result<()>;
+    /// The window in front, to give it back the focus after an apply.
+    fn foreground(&self) -> Option<u64> {
+        None
+    }
+    fn focus(&self, _window_id: u64) {}
     /// Start an app.
     fn launch(&self, launch: &Launch) -> Result<()>;
     /// The windows a browser says it has open, with their tabs. Empty when it isn't a

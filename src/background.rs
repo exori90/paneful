@@ -168,6 +168,7 @@ impl App {
             remember: Some(config::remember_path(&self.path)),
             launch: self.cfg.settings.launch_missing,
             launch_timeout: Duration::from_secs(self.cfg.settings.launch_timeout_secs),
+            snap: self.cfg.settings.snap,
             ..Default::default()
         };
         let busy = self.busy.clone();

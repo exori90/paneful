@@ -180,6 +180,7 @@ fn apply_options(cfg: &Config, path: &Path, no_launch: bool, dry_run: bool) -> A
         remember: Some(config::remember_path(path)),
         launch: cfg.settings.launch_missing && !no_launch,
         launch_timeout: Duration::from_secs(cfg.settings.launch_timeout_secs),
+        snap: cfg.settings.snap,
         dry_run,
         ..Default::default()
     }

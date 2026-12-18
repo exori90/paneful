@@ -21,11 +21,14 @@ pub struct Settings {
     pub startup_preset: Option<String>,
     /// Seconds to wait after signing in before applying it, so other apps can start.
     pub startup_delay_secs: u64,
+    /// Snap windows that fill a half or a quarter of a screen the way Windows does,
+    /// so they resize together and get their size back when dragged out.
+    pub snap: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { launch_missing: true, launch_timeout_secs: 20, run_in_background: false, startup_preset: None, startup_delay_secs: 10 }
+        Self { launch_missing: true, launch_timeout_secs: 20, run_in_background: false, startup_preset: None, startup_delay_secs: 10, snap: true }
     }
 }
 

@@ -38,7 +38,7 @@ impl Desktop for FakeDesktop {
         Ok(self.windows.borrow().clone())
     }
 
-    fn place(&self, window_id: u64, rect: Rect, state: WindowState) -> Result<()> {
+    fn place(&self, window_id: u64, rect: Rect, state: WindowState, _snap: bool) -> Result<()> {
         let mut windows = self.windows.borrow_mut();
         let w = windows.iter_mut().find(|w| w.id == window_id).ok_or_else(|| anyhow!("no window {window_id}"))?;
         w.rect = rect;

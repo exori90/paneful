@@ -9,16 +9,20 @@ use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows_sys::core::BOOL;
 
@@ -265,7 +269,23 @@ impl Desktop for WindowsDesktop {
         Ok(handles.into_iter().filter_map(|h| describe(h, own)).collect())
     }
 
-    fn place(&self, window_id: u64, target: Rect, state: WindowState) -> Result<()> {
+    fn foreground(&self) -> Option<u64> {
+        // SAFETY: no arguments.
+        let h = unsafe { GetForegroundWindow() };
+        (!h.is_null()).then_some(h as usize as u64)
+    }
+
+    fn focus(&self, window_id: u64) {
+        let hwnd = window_id as usize as HWND;
+        // SAFETY: a stale handle just fails.
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                bring_to_front(hwnd);
+            }
+        }
+    }
+
+    fn place(&self, window_id: u64, target: Rect, state: WindowState, snap: bool) -> Result<()> {
         let hwnd = window_id as usize as HWND;
         // SAFETY: Win32 refuses stale or foreign handles with an error, which we report.
         unsafe {
@@ -273,29 +293,24 @@ impl Desktop for WindowsDesktop {
                 bail!("the window has closed");
             }
             ShowWindow(hwnd, SW_RESTORE);
-            // Twice: moving to a monitor with another scale makes Windows resize the
-            // window once it arrives, and the invisible borders change size with it.
-            for _ in 0..2 {
-                let (outer, frame) = (window_rect(hwnd), frame_bounds(hwnd));
-                let (l, t, r, b) = match (outer, frame) {
-                    (Some(o), Some(f)) => (f.left - o.left, f.top - o.top, o.right - f.right, o.bottom - f.bottom),
-                    _ => (0, 0, 0, 0),
-                };
-                let ok = SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    target.x - l,
-                    target.y - t,
-                    target.width + l + r,
-                    target.height + t + b,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                if ok == 0 {
-                    bail!("Windows refused to move it (it may run as administrator)");
-                }
+            if !move_to(hwnd, target) {
+                bail!("Windows refused to move it (it may run as administrator)");
             }
             match state {
-                WindowState::Normal => {}
+                WindowState::Normal => {
+                    // Only from a window that isn't snapped already: Win+Right on a window
+                    // snapped right moves it on to the next screen.
+                    if snap
+                        && is_arranged(hwnd) == Some(false)
+                        && let Some(keys) = snap_keys(target)
+                    {
+                        snap_window(hwnd, &keys);
+                        // Somewhere else than meant (another screen, say): put it back, unsnapped.
+                        if frame_bounds(hwnd).is_some_and(|f| !close(rect(f), target)) {
+                            move_to(hwnd, target);
+                        }
+                    }
+                }
                 WindowState::Maximized => {
                     ShowWindow(hwnd, SW_MAXIMIZE);
                 }
@@ -348,6 +363,159 @@ fn shell_start(path: &str, args: &[String], dir: Option<&Path>) -> Result<()> {
         bail!("could not start {path} as administrator: {}", std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Move the window so its visible frame is at `target`.
+unsafe fn move_to(hwnd: HWND, target: Rect) -> bool {
+    // Twice: moving to a monitor with another scale makes Windows resize the window
+    // once it arrives, and the invisible borders change size with it.
+    for _ in 0..2 {
+        let (outer, frame) = (window_rect(hwnd), frame_bounds(hwnd));
+        let (l, t, r, b) = match (outer, frame) {
+            (Some(o), Some(f)) => (f.left - o.left, f.top - o.top, o.right - f.right, o.bottom - f.bottom),
+            _ => (0, 0, 0, 0),
+        };
+        // SAFETY: a stale handle just fails.
+        let ok = unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), target.x - l, target.y - t, target.width + l + r, target.height + t + b, SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        if ok == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn close(a: Rect, b: Rect) -> bool {
+    let near = |x: i32, y: i32| (x - y).abs() <= 16;
+    near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) && near(a.height, b.height)
+}
+
+/// Whether Windows has the window snapped. None before Windows 10 2004, which lacks
+/// the call; snapping is then left alone.
+fn is_arranged(hwnd: HWND) -> Option<bool> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type IsWindowArranged = unsafe extern "system" fn(HWND) -> BOOL;
+    // SAFETY: user32 is loaded in every GUI process; the signature matches the export.
+    unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        let f = GetProcAddress(user32, c"IsWindowArranged".as_ptr().cast())?;
+        let f: IsWindowArranged = std::mem::transmute(f);
+        Some(f(hwnd) != 0)
+    }
+}
+
+// ---- Snapping ----
+//
+// Windows has no call that snaps a window. Its own snapping also comes from the
+// keyboard: Win+Left/Right snaps to a half of the window's screen, and then Win+Up/Down
+// to a quarter. Windows then treats the window as snapped: snapped neighbours resize
+// together, and dragging it out gives it back its earlier size.
+
+/// Win+Arrow keys that snap a window to `target`, if `target` is a half (left or right)
+/// or a quarter of its screen's work area.
+fn snap_keys(target: Rect) -> Option<Vec<VIRTUAL_KEY>> {
+    let work = {
+        let r = RECT { left: target.x, top: target.y, right: target.x + target.width, bottom: target.y + target.height };
+        // SAFETY: valid pointers; the struct size is set.
+        unsafe {
+            let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut info) == 0 {
+                return None;
+            }
+            rect(info.rcWork)
+        }
+    };
+    snap_keys_for(target, work)
+}
+
+fn snap_keys_for(target: Rect, work: Rect) -> Option<Vec<VIRTUAL_KEY>> {
+    // Halves of an odd size and frame rounding are a few pixels off.
+    let near = |a: i32, b: i32| (a - b).abs() <= 8;
+    let (half_w, half_h) = (work.width / 2, work.height / 2);
+    if !near(target.width, half_w) {
+        return None;
+    }
+    let side = if near(target.x, work.x) {
+        VK_LEFT
+    } else if near(target.x + target.width, work.x + work.width) {
+        VK_RIGHT
+    } else {
+        return None;
+    };
+    if near(target.y, work.y) && near(target.height, work.height) {
+        Some(vec![side])
+    } else if near(target.height, half_h) && near(target.y, work.y) {
+        Some(vec![side, VK_UP])
+    } else if near(target.height, half_h) && near(target.y + target.height, work.y + work.height) {
+        Some(vec![side, VK_DOWN])
+    } else {
+        None
+    }
+}
+
+fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
+fn send(inputs: &[INPUT]) {
+    // SAFETY: the slice and its length match.
+    unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
+/// Make `hwnd` the foreground window. Windows lets a program do that only right after
+/// input, so a lone Alt press comes first, as other window tools do.
+unsafe fn bring_to_front(hwnd: HWND) -> bool {
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        send(&[key(VK_MENU, false), key(VK_MENU, true)]);
+        SetForegroundWindow(hwnd);
+        for _ in 0..20 {
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+}
+
+/// Snap with Win+keys. The window is already at its spot, so if anything fails it
+/// stays where it is, just not snapped.
+unsafe fn snap_window(hwnd: HWND, keys: &[VIRTUAL_KEY]) {
+    unsafe {
+        // A resizable window only: Windows does not snap the others.
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0 || !bring_to_front(hwnd) {
+            return;
+        }
+        let mut inputs = vec![key(VK_LWIN, false)];
+        for &k in keys {
+            inputs.push(key(k, false));
+            inputs.push(key(k, true));
+        }
+        inputs.push(key(VK_LWIN, true));
+        send(&inputs);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // Windows may now offer to fill the rest of the screen (Snap Assist). Close it,
+        // but only when it is that offer in front: Escape must not go to an app.
+        let front = GetForegroundWindow();
+        if front != hwnd && !front.is_null() {
+            let mut pid = 0;
+            GetWindowThreadProcessId(front, &mut pid);
+            if exe_path(pid).is_some_and(|p| exe_file_name(&p).eq_ignore_ascii_case("explorer.exe")) {
+                send(&[key(VK_ESCAPE, false), key(VK_ESCAPE, true)]);
+            }
+        }
+    }
 }
 
 /// Open a file or folder with its default program.
@@ -453,4 +621,20 @@ pub fn set_start_with_windows(on: bool) -> Result<()> {
         bail!("Windows refused to change what starts with it (error {status})");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves_and_quarters_snap() {
+        let work = Rect::new(0, 0, 3840, 2100);
+        assert_eq!(snap_keys_for(Rect::new(0, 0, 1920, 2100), work), Some(vec![VK_LEFT]));
+        assert_eq!(snap_keys_for(Rect::new(1920, 0, 1920, 2100), work), Some(vec![VK_RIGHT]));
+        assert_eq!(snap_keys_for(Rect::new(1920, 1050, 1920, 1050), work), Some(vec![VK_RIGHT, VK_DOWN]));
+        assert_eq!(snap_keys_for(Rect::new(-2, 0, 1924, 1052), work), Some(vec![VK_LEFT, VK_UP]));
+        assert_eq!(snap_keys_for(Rect::new(0, 0, 1280, 2100), work), None, "a third");
+        assert_eq!(snap_keys_for(Rect::new(0, 0, 3840, 1050), work), None, "top half");
+    }
 }
