@@ -61,10 +61,19 @@ paneful --background         the tray icon, for hotkeys (what Windows starts)
 
 Presets are kept in `%APPDATA%\paneful\presets.toml`, a plain text file you can edit by hand.
 
+## Install
+
+Run `paneful-setup-<version>.exe`. It installs for you alone, in
+`%LOCALAPPDATA%\Programs\Paneful`, without asking for administrator rights, and adds
+Paneful to the Start menu. Leave the box ticked to run it in the background and start it
+with Windows, for hotkeys and a preset at startup; you can change that in its settings
+later. Uninstall it in Windows' Settings; your presets stay.
+
 ## Build
 
 ```
 cargo build --release
+tools\Publish.ps1             the installer, in target\dist (needs Inno Setup 6)
 ```
 
 `target\release\paneful.exe` is the whole app. Keep it where it is once you turn on

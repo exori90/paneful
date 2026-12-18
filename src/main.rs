@@ -65,6 +65,11 @@ enum Cmd {
     Windows,
     /// Print where the presets file is.
     Path,
+    /// Turn running in the background (tray icon, hotkeys, startup preset) on or off.
+    Background {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -92,6 +97,16 @@ fn run(cmd: Cmd, path: PathBuf) -> Result<()> {
     let mut cfg = config::load(&path)?;
     match cmd {
         Cmd::Path => println!("{}", path.display()),
+        Cmd::Background { state } => {
+            let on = state == "on";
+            cfg.settings.run_in_background = on;
+            // The background app reads the setting when it starts, and quits when it sees it off.
+            config::save(&path, &cfg)?;
+            platform::set_start_with_windows(on)?;
+            if on && !platform::background_running() {
+                platform::start_background()?;
+            }
+        }
         Cmd::List => {
             if cfg.presets.is_empty() {
                 println!("No presets yet. Save one with `paneful capture <name>`.");
